@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
 ### Added
 - Opt-in `schema_version: 2` External CLI Runners in `core/config/models.py` (`SUPPORTED_SCHEMA_VERSIONS = (1, 2)`), supporting `runners.<name>` configuration (`adapter`, `binary`, `profile`, `api_key_env`, `extra_env_passthrough`, `timeout_seconds`, `on_error`, `allow_git_mode`), `overrides.<platform>.<role>.runner` bindings (including `runner: "native"` project opt-outs), `resolve_runners()`, and CLI subcommands (`runner-add`, `runner-remove`, `runner-list`, `runner-test`, `set-override --runner`, and the `runner` column in `show`) via `paddock models ...` and `scripts/models.py`.
 - Zero-dependency Python 3.12+ stdlib runner wrapper and extensible adapter registry in `core/config/runner.py` (`RunnerAdapter`, `AdapterInvocation`, `ADAPTER_REGISTRY`, `DshAdapter`, `execute_task`, `test_runner`) supporting `@deepseek-ai/dsh` (`--profile headless`, `cordis.patch.yml` / capability-probed `--model` and `--effort`, Windows `.cmd`/`.exe` resolution, stdin + temp UTF-8 prompt fallback above Windows `CreateProcess` limits, pre/post git `changed_files` + `git diff --stat` capture, `<PADDOCK_HOME>/logs/runners/` logs, and `WORKER_SCHEMA` JSON output).
@@ -93,7 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean 3,000-character problem truncation in `format_problems_capped()` without emitting a leading `; ...` prefix.
 - In-place atomic Antigravity plugin reinstall in `scripts/install.py` with stale-entry pruning to prevent Windows `[WinError 32]` directory handle locks.
 
-[Unreleased]: https://github.com/vdtongdev/paddock/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/vdtongdev/paddock/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/vdtongdev/paddock/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/vdtongdev/paddock/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/vdtongdev/paddock/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/vdtongdev/paddock/compare/v0.2.0...v0.3.0
