@@ -94,12 +94,16 @@ def test_sync_detects_drift_and_repairs_without_touching_orchestrating(tmp_path:
     (repo / "platforms" / "claude" / "scripts" / "paddock_core" / "agents.py").write_text(
         "# drifted agents\n", encoding="utf-8"
     )
+    (repo / "platforms" / "antigravity" / "scripts" / "paddock_core" / "runner.py").write_text(
+        "# drifted runner\n", encoding="utf-8"
+    )
     (repo / "platforms" / "antigravity" / "scripts" / "paddock_core" / "worktree.py").write_text(
         "# drifted worktree\n", encoding="utf-8"
     )
     (repo / "platforms" / "claude" / "scripts" / "paddock_core" / "worktree_mcp_server.py").write_text(
         "# drifted worktree mcp\n", encoding="utf-8"
     )
+    (repo / "platforms" / "claude" / "scripts" / "paddock_core" / "runner.py").unlink()
     (repo / "platforms" / "claude" / "scripts" / "paddock_core" / "worktree.py").unlink()
     (repo / "platforms" / "antigravity" / "scripts" / "paddock_core" / "worktree_mcp_server.py").unlink()
     (repo / "platforms" / "claude" / "scripts" / "paddock_core" / "agents" / "implementer.md").write_text(
@@ -122,13 +126,19 @@ def test_sync_detects_drift_and_repairs_without_touching_orchestrating(tmp_path:
     extra_claude_agent.write_text("leftover", encoding="utf-8")
 
     drift = sync.sync_all(repo, check=True)
-    assert len(drift) == 15
+    assert len(drift) == 17
+    assert any("antigravity" in item and "runner.py" in item for item in drift)
+    assert any("claude" in item and "runner.py" in item for item in drift)
     assert any("worktree.py" in item for item in drift)
     assert any("worktree_mcp_server.py" in item for item in drift)
 
     sync.sync_all(repo, check=False)
     assert sync.sync_all(repo, check=True) == []
     for plat in ("antigravity", "claude"):
+        for fname in sync.CORE_CONFIG_FILES:
+            assert (repo / "platforms" / plat / "scripts" / "paddock_core" / fname).read_text(
+                encoding="utf-8"
+            ) == (repo / "core" / "config" / fname).read_text(encoding="utf-8")
         for fname in sync.CORE_GIT_FILES:
             assert (repo / "platforms" / plat / "scripts" / "paddock_core" / fname).read_text(
                 encoding="utf-8"
@@ -169,7 +179,7 @@ def test_sync_parity_compilation_and_ignores_custom_paddock_home_models(
     # Verify config module and canonical agent copies inside paddock_core/ match core/ byte-for-byte.
     for plat in ("antigravity", "claude"):
         core_dst = repo / "platforms" / plat / "scripts" / "paddock_core"
-        for cfg_name in ("models.py", "agents.py"):
+        for cfg_name in ("models.py", "agents.py", "runner.py"):
             assert (core_dst / cfg_name).read_text(encoding="utf-8") == (
                 repo / "core" / "config" / cfg_name
             ).read_text(encoding="utf-8")
@@ -436,6 +446,7 @@ def test_repo_platforms_have_zero_sync_drift() -> None:
             "mcp_server.py",
             "models.py",
             "agents.py",
+            "runner.py",
             "worktree.py",
             "worktree_mcp_server.py",
         ):

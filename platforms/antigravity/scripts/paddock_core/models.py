@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import importlib
 import importlib.util
 import json
 import os
@@ -50,6 +51,15 @@ def _import_memory():
 memory = _import_memory()
 
 SCHEMA_VERSION = 1
+SUPPORTED_SCHEMA_VERSIONS: tuple[int, ...] = (1, 2)
+SUPPORTED_RUNNER_ADAPTERS: tuple[str, ...] = ("dsh",)
+RUNNER_ON_ERROR_MODES: tuple[str, ...] = ("block", "fallback_native")
+DEFAULT_RUNNER_BINARY = "dsh"
+DEFAULT_RUNNER_PROFILE = "headless"
+DEFAULT_RUNNER_TIMEOUT = 600
+MIN_RUNNER_TIMEOUT = 30
+MAX_RUNNER_TIMEOUT = 3600
+DEFAULT_RUNNER_ON_ERROR = "block"
 
 PLATFORMS: tuple[str, ...] = ("antigravity", "claude", "codex", "copilot", "pi")
 ROLES: tuple[str, ...] = ("generalist", "implementer", "ui", "planner", "builder", "verifier")
@@ -172,8 +182,28 @@ SINGLE_PROVIDER_PLATFORMS = frozenset({"antigravity", "claude"})
 MULTI_PROVIDER_PLATFORMS = frozenset({"codex", "copilot", "pi"})
 SINGLE_MODEL_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{1,63}\Z")
 MULTI_MODEL_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}(?:/[a-z0-9][a-z0-9._-]{0,63})?\Z")
-ALLOWED_CONFIG_KEYS = frozenset({"schema_version", "preset", "tiers", "roles", "overrides"})
+EXTERNAL_MODEL_RE = re.compile(
+    r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?\Z"
+)
+RUNNER_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{1,63}\Z")
+ENV_VAR_NAME_RE = re.compile(r"\A[A-Z_][A-Z0-9_]{0,63}\Z")
+ALLOWED_CONFIG_KEYS = frozenset(
+    {"schema_version", "preset", "tiers", "roles", "overrides", "runners"}
+)
+ALLOWED_RUNNER_KEYS = frozenset(
+    {
+        "adapter",
+        "binary",
+        "profile",
+        "api_key_env",
+        "extra_env_passthrough",
+        "timeout_seconds",
+        "on_error",
+        "allow_git_mode",
+    }
+)
 UNSAFE_MODEL_CHARS = frozenset("\n\r\t\0'\"\\$`!;|&<>(){}[]#:,?*~ ")
+BINARY_SHELL_META_CHARS = frozenset("\n\r\t\0'\"$`!;|&<>(){}[]#,*?~")
 
 
 def _is_symlink_or_junction(path: Path) -> bool:
@@ -313,6 +343,171 @@ def validate_model_id(
     return model, clean_effort
 
 
+def validate_external_model_id(
+    model: str,
+    effort: str | None = None,
+) -> tuple[str, str | None]:
+    """Validate external runner model ID and optional effort."""
+    if not isinstance(model, str) or not model:
+        raise ValueError("Model must be a non-empty string")
+    if any(ch in UNSAFE_MODEL_CHARS for ch in model):
+        raise ValueError(f"Unsafe or unsupported characters in model {model!r}")
+    if ".." in model:
+        raise ValueError(f"Path traversal sequence '..' rejected in model {model!r}")
+    if model.startswith("/") or model.endswith("/") or model.count("/") > 1:
+        raise ValueError(f"Invalid slash placement in model {model!r}")
+    if not (1 <= len(model) <= 129) or not EXTERNAL_MODEL_RE.fullmatch(model):
+        raise ValueError(
+            f"Invalid external model {model!r}; "
+            "must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$"
+        )
+    clean_effort = validate_effort(effort) if effort is not None else None
+    return model, clean_effort
+
+
+def validate_runner_name(name: str) -> str:
+    """Validate an external runner name (explicitly rejecting 'native')."""
+    if not isinstance(name, str) or name == "native" or not RUNNER_NAME_RE.fullmatch(name):
+        raise ValueError(
+            f"Invalid runner name {name!r}; must match ^[a-z0-9][a-z0-9._-]{{1,63}}$ and cannot be 'native'"
+        )
+    return name
+
+
+def validate_env_var_name(name: str) -> str:
+    """Validate an environment variable name (rejecting raw secrets, tokens, or key=value pairs)."""
+    if not isinstance(name, str) or not ENV_VAR_NAME_RE.fullmatch(name):
+        raise ValueError(
+            f"Invalid env var name {name!r}; must match ^[A-Z_][A-Z0-9_]{{0,63}}$ "
+            "(pass env var name, never a raw token or key=value)"
+        )
+    return name
+
+
+def validate_runner_binary(binary: str) -> str:
+    """Validate runner executable as a bare name or safe absolute path without traversal/shell metacharacters."""
+    if not isinstance(binary, str) or not binary or binary != binary.strip() or binary.startswith("-"):
+        raise ValueError(f"Invalid runner binary {binary!r}")
+    if Path(binary).is_absolute():
+        if any(ch in BINARY_SHELL_META_CHARS for ch in binary):
+            raise ValueError(f"Unsafe shell metacharacters in runner binary {binary!r}")
+        if os.name != "nt" and "\\" in binary:
+            raise ValueError(f"Unsafe backslash in POSIX runner binary path {binary!r}")
+        has_win_drive = (
+            os.name == "nt"
+            and len(binary) >= 3
+            and binary[0].isalpha()
+            and binary[1] == ":"
+            and binary[2] in ("/", "\\")
+        )
+        rest = binary[2:] if has_win_drive else binary
+        if ":" in rest:
+            raise ValueError(f"Unexpected ':' in runner binary path {binary!r}")
+        if ".." in re.split(r"[\\/]", binary):
+            raise ValueError(f"Path traversal '..' rejected in runner binary {binary!r}")
+        return binary
+
+    if "/" in binary or "\\" in binary:
+        raise ValueError(
+            f"Relative path {binary!r} rejected for runner binary; use a bare executable name or absolute path"
+        )
+    if binary in {".", ".."} or ".." in binary:
+        raise ValueError(f"Path traversal sequence '..' rejected in runner binary {binary!r}")
+    if any(ch in UNSAFE_MODEL_CHARS for ch in binary):
+        raise ValueError(f"Unsafe characters in runner binary {binary!r}")
+    return binary
+
+
+def validate_runner_profile(profile: str) -> str:
+    """Validate runner profile name without unsafe characters or traversal."""
+    if not isinstance(profile, str) or not profile or profile.startswith("-"):
+        raise ValueError(f"Invalid runner profile {profile!r}")
+    if any(ch in UNSAFE_MODEL_CHARS for ch in profile):
+        raise ValueError(f"Unsafe characters in runner profile {profile!r}")
+    if ".." in profile:
+        raise ValueError(f"Path traversal '..' rejected in runner profile {profile!r}")
+    return profile
+
+
+def _validate_runner_entry(name: str, entry: Any) -> dict[str, Any]:
+    clean_name = validate_runner_name(name)
+    if not isinstance(entry, dict):
+        raise ValueError(f"Runner entry 'runners.{clean_name}' must be a JSON object")
+    unknown = set(entry) - ALLOWED_RUNNER_KEYS
+    if unknown:
+        raise ValueError(
+            f"Unknown or unsupported field(s) in runners.{clean_name}: {sorted(unknown)}"
+        )
+
+    adapter = entry.get("adapter")
+    if not isinstance(adapter, str) or adapter not in SUPPORTED_RUNNER_ADAPTERS:
+        raise ValueError(
+            f"Unsupported adapter {adapter!r} for runner {clean_name!r}; "
+            f"expected one of {SUPPORTED_RUNNER_ADAPTERS}"
+        )
+
+    clean_binary = validate_runner_binary(entry["binary"]) if "binary" in entry else DEFAULT_RUNNER_BINARY
+    clean_profile = (
+        validate_runner_profile(entry["profile"]) if "profile" in entry else DEFAULT_RUNNER_PROFILE
+    )
+    clean_api_key_env = (
+        validate_env_var_name(entry["api_key_env"]) if "api_key_env" in entry else None
+    )
+
+    clean_extra_env: list[str] = []
+    if "extra_env_passthrough" in entry:
+        raw_extra = entry["extra_env_passthrough"]
+        if not isinstance(raw_extra, list):
+            raise ValueError(
+                f"'runners.{clean_name}.extra_env_passthrough' must be a list of env var names"
+            )
+        clean_extra_env = list(dict.fromkeys(validate_env_var_name(item) for item in raw_extra))
+
+    if "timeout_seconds" in entry:
+        raw_timeout = entry["timeout_seconds"]
+        if type(raw_timeout) is not int:
+            raise ValueError(
+                f"'runners.{clean_name}.timeout_seconds' must be an integer, got {raw_timeout!r}"
+            )
+        clean_timeout = max(MIN_RUNNER_TIMEOUT, min(MAX_RUNNER_TIMEOUT, raw_timeout))
+    else:
+        clean_timeout = DEFAULT_RUNNER_TIMEOUT
+
+    if "on_error" in entry:
+        raw_on_error = entry["on_error"]
+        if not isinstance(raw_on_error, str) or raw_on_error not in RUNNER_ON_ERROR_MODES:
+            raise ValueError(
+                f"Invalid on_error {raw_on_error!r} for runner {clean_name!r}; "
+                f"expected one of {RUNNER_ON_ERROR_MODES}"
+            )
+        clean_on_error = raw_on_error
+    else:
+        clean_on_error = DEFAULT_RUNNER_ON_ERROR
+
+    if "allow_git_mode" in entry:
+        raw_allow_git = entry["allow_git_mode"]
+        if type(raw_allow_git) is not bool:
+            raise ValueError(
+                f"'runners.{clean_name}.allow_git_mode' must be a boolean, got {raw_allow_git!r}"
+            )
+        clean_allow_git = raw_allow_git
+    else:
+        clean_allow_git = False
+
+    cleaned: dict[str, Any] = {
+        "adapter": adapter,
+        "binary": clean_binary,
+        "profile": clean_profile,
+        "extra_env_passthrough": clean_extra_env,
+        "timeout_seconds": clean_timeout,
+        "on_error": clean_on_error,
+        "allow_git_mode": clean_allow_git,
+    }
+    if clean_api_key_env is not None:
+        cleaned["api_key_env"] = clean_api_key_env
+    return cleaned
+
+
 def _validate_role_entry(role: str, entry: Any) -> str | dict[str, str]:
     validate_role(role)
     if isinstance(entry, str):
@@ -340,28 +535,62 @@ def _validate_tier_entry(platform: str, tier: str, entry: Any) -> dict[str, str]
     return _serialize_tier_entry(model, effort)
 
 
-def _validate_override_entry(platform: str, role: str, entry: Any) -> dict[str, str]:
+def _validate_override_entry(
+    platform: str,
+    role: str,
+    entry: Any,
+    *,
+    schema_version: int = 1,
+) -> dict[str, str]:
     validate_role(role)
     if not isinstance(entry, dict) or not entry:
         raise ValueError(f"Override entry {platform}.{role} must be a non-empty mapping")
-    unknown = set(entry) - {"model", "effort"}
+    if schema_version == 1 and "runner" in entry:
+        raise ValueError(f"Override '{platform}.{role}.runner' requires schema_version 2")
+    unknown = set(entry) - {"runner", "model", "effort"}
     if unknown:
         raise ValueError(f"Unknown keys in override {platform}.{role}: {sorted(unknown)}")
+
+    clean_runner: str | None = None
+    if "runner" in entry:
+        raw_runner = entry["runner"]
+        if raw_runner == "native":
+            clean_runner = "native"
+        else:
+            clean_runner = validate_runner_name(raw_runner)
+
+    if "model" in entry and entry["model"] is None:
+        raise ValueError(f"Override entry {platform}.{role} 'model' cannot be null")
+    if "effort" in entry and entry["effort"] is None:
+        raise ValueError(f"Override entry {platform}.{role} 'effort' cannot be null")
+
     model = entry.get("model")
     effort = entry.get("effort")
+    is_external = clean_runner is not None and clean_runner != "native"
+
+    out: dict[str, str] = {}
+    if clean_runner is not None:
+        out["runner"] = clean_runner
+
     if model is not None:
-        clean_model, clean_effort = validate_model_id(platform, model, effort)
-        out: dict[str, str] = {"model": clean_model}
+        if is_external:
+            clean_model, clean_effort = validate_external_model_id(model, effort)
+        else:
+            clean_model, clean_effort = validate_model_id(platform, model, effort)
+        out["model"] = clean_model
         if clean_effort is not None:
             out["effort"] = clean_effort
-        return out
-    if effort is None:
-        raise ValueError(f"Override entry {platform}.{role} must set 'model' or 'effort'")
-    return {"effort": validate_effort(effort)}
+    elif effort is not None:
+        out["effort"] = validate_effort(effort)
+    elif clean_runner is None:
+        raise ValueError(
+            f"Override entry {platform}.{role} must set at least one of 'runner', 'model', or 'effort'"
+        )
+    return out
 
 
 def validate_config(data: Any) -> dict[str, Any]:
-    """Validate parsed `models.json` mapping against schema_version=1."""
+    """Validate parsed `models.json` mapping against schema_version 1 or 2."""
     if not isinstance(data, dict):
         raise ValueError("Config root must be a JSON object")
     unknown_top = set(data) - ALLOWED_CONFIG_KEYS
@@ -369,12 +598,23 @@ def validate_config(data: Any) -> dict[str, Any]:
         raise ValueError(f"Unknown top-level config keys: {sorted(unknown_top)}")
 
     sv = data.get("schema_version")
-    if type(sv) is not int or sv != SCHEMA_VERSION:
+    if type(sv) is not int or sv not in SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(
-            f"Unsupported schema_version {sv!r}; expected integer {SCHEMA_VERSION}"
+            f"Unsupported schema_version {sv!r}; expected one of {SUPPORTED_SCHEMA_VERSIONS}"
         )
 
-    cleaned: dict[str, Any] = {"schema_version": SCHEMA_VERSION}
+    cleaned: dict[str, Any] = {"schema_version": sv}
+
+    if "runners" in data:
+        if sv == 1:
+            raise ValueError("'runners' requires schema_version 2")
+        raw_runners = data["runners"]
+        if not isinstance(raw_runners, dict):
+            raise ValueError("'runners' must be a JSON object")
+        cleaned["runners"] = {
+            validate_runner_name(name): _validate_runner_entry(name, spec)
+            for name, spec in raw_runners.items()
+        }
 
     if "preset" in data:
         cleaned["preset"] = validate_preset(data["preset"])
@@ -413,7 +653,9 @@ def validate_config(data: Any) -> dict[str, Any]:
             if not isinstance(role_map, dict):
                 raise ValueError(f"'overrides.{clean_plat}' must be a JSON object")
             clean_overrides[clean_plat] = {
-                validate_role(r): _validate_override_entry(clean_plat, r, spec)
+                validate_role(r): _validate_override_entry(
+                    clean_plat, r, spec, schema_version=sv
+                )
                 for r, spec in role_map.items()
             }
         cleaned["overrides"] = clean_overrides
@@ -592,6 +834,42 @@ def format_antigravity_swarm_model(model: str, effort: str | None) -> str:
     return f"{model}-{effort or DEFAULT_EFFORT}"
 
 
+def _effective_schema_version(
+    global_cfg: dict[str, Any] | None,
+    project_cfg: dict[str, Any] | None,
+) -> int:
+    for cfg in (global_cfg, project_cfg):
+        if isinstance(cfg, dict) and cfg.get("schema_version") == 2:
+            return 2
+    return SCHEMA_VERSION
+
+
+def resolve_runners(
+    cwd: str | Path = ".",
+    *,
+    global_cfg: dict[str, Any] | None = None,
+    project_cfg: dict[str, Any] | None = None,
+    home: str | Path | None = None,
+    _layers_loaded: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Merge global and project external runner definitions (project overrides global by name)."""
+    if not _layers_loaded:
+        if global_cfg is None:
+            global_cfg = load_config_layer("global", cwd, home=home)
+        if project_cfg is None:
+            project_cfg = load_config_layer("project", cwd, home=home)
+
+    merged: dict[str, dict[str, Any]] = {}
+    for cfg in (global_cfg, project_cfg):
+        if not cfg:
+            continue
+        runners_map = cfg.get("runners")
+        if isinstance(runners_map, dict):
+            for name, spec in runners_map.items():
+                merged[name] = copy.deepcopy(spec)
+    return merged
+
+
 def load_effective_config(
     cwd: str | Path = ".",
     *,
@@ -602,6 +880,8 @@ def load_effective_config(
     project_cfg = load_config_layer("project", cwd, home=home)
 
     merged = default_config()
+    effective_sv = _effective_schema_version(global_cfg, project_cfg)
+    merged["schema_version"] = effective_sv
     merged["tiers"] = _merge_tiers(global_cfg, project_cfg)
 
     for layer_cfg in (global_cfg, project_cfg):
@@ -617,6 +897,16 @@ def load_effective_config(
             for plat, role_map in layer_cfg["overrides"].items():
                 for role, ov in role_map.items():
                     merged["overrides"].setdefault(plat, {})[role] = dict(ov)
+
+    merged_runners = resolve_runners(
+        cwd,
+        global_cfg=global_cfg,
+        project_cfg=project_cfg,
+        home=home,
+        _layers_loaded=True,
+    )
+    if effective_sv == 2 and merged_runners:
+        merged["runners"] = merged_runners
 
     return merged
 
@@ -651,14 +941,53 @@ def _resolve_tier_baseline(
     return tier_source, tier, model, effort
 
 
+def _resolve_override_context(
+    tier_source: str,
+    base_model: str,
+    base_effort: str | None,
+    glob_ov: dict[str, str] | None,
+    proj_ov: dict[str, str] | None,
+) -> tuple[str, str, str | None]:
+    """Resolve effective `(active_runner, fallback_model, fallback_effort)` across layers."""
+    glob_applies = bool(glob_ov) and tier_source != "project-tier"
+    glob_runner = glob_ov.get("runner", "native") if glob_applies and glob_ov else "native"
+
+    if proj_ov:
+        proj_runner = proj_ov.get("runner")
+        if proj_runner == "native":
+            return "native", base_model, base_effort
+        if proj_runner is not None:
+            if glob_applies and glob_ov and glob_runner == proj_runner:
+                return (
+                    proj_runner,
+                    glob_ov.get("model", base_model),
+                    glob_ov.get("effort", base_effort),
+                )
+            return proj_runner, base_model, base_effort
+        if glob_applies and glob_ov:
+            return (
+                glob_runner,
+                glob_ov.get("model", base_model),
+                glob_ov.get("effort", base_effort),
+            )
+        return "native", base_model, base_effort
+
+    if glob_applies and glob_ov:
+        return glob_runner, base_model, base_effort
+
+    return "native", base_model, base_effort
+
+
 def _apply_override_layer(
     platform: str,
     ov: dict[str, str],
     fallback_model: str,
     fallback_effort: str | None,
+    *,
+    runner: str = "native",
 ) -> tuple[str, str | None]:
     model = ov.get("model", fallback_model)
-    if is_antigravity_bare_alias(platform, model):
+    if runner == "native" and is_antigravity_bare_alias(platform, model):
         return model, None
     ov_effort = ov.get("effort")
     if ov_effort is not None:
@@ -678,13 +1007,11 @@ def resolve_role(
     home: str | Path | None = None,
     _layers_loaded: bool = False,
 ) -> dict[str, Any]:
-    """Resolve effective model, effort, source layer, and Antigravity aliases for `(platform, role)`."""
+    """Resolve effective model, effort, runner, source layer, and Antigravity aliases for `(platform, role)`."""
     clean_platform = validate_platform(platform)
     clean_role = validate_role(role)
 
-    if call_time_model is not None:
-        validate_model_id(clean_platform, call_time_model, call_time_effort)
-    elif call_time_effort is not None:
+    if call_time_effort is not None:
         validate_effort(call_time_effort)
 
     if not _layers_loaded:
@@ -693,6 +1020,13 @@ def resolve_role(
         if project_cfg is None:
             project_cfg = load_config_layer("project", cwd, home=home)
 
+    effective_runners = resolve_runners(
+        cwd,
+        global_cfg=global_cfg,
+        project_cfg=project_cfg,
+        home=home,
+        _layers_loaded=True,
+    )
     effective_tiers = _merge_tiers(global_cfg, project_cfg)
     tier_source, base_tier, base_model, base_effort = _resolve_tier_baseline(
         clean_platform,
@@ -704,31 +1038,64 @@ def resolve_role(
 
     proj_ov = (project_cfg or {}).get("overrides", {}).get(clean_platform, {}).get(clean_role)
     glob_ov = (global_cfg or {}).get("overrides", {}).get(clean_platform, {}).get(clean_role)
+    active_runner, fallback_model, fallback_effort = _resolve_override_context(
+        tier_source,
+        base_model,
+        base_effort,
+        glob_ov,
+        proj_ov,
+    )
+
+    if call_time_model is not None:
+        if active_runner != "native":
+            validate_external_model_id(call_time_model, call_time_effort)
+        else:
+            validate_model_id(clean_platform, call_time_model, call_time_effort)
 
     resolved_tier: str | None = None
     if call_time_model is not None or call_time_effort is not None:
         source = "call-time"
-        fallback_model = proj_ov.get("model", base_model) if proj_ov else (
-            glob_ov.get("model", base_model) if glob_ov and tier_source != "project-tier" else base_model
-        )
-        model = call_time_model if call_time_model is not None else fallback_model
-        if is_antigravity_bare_alias(clean_platform, model):
+        if proj_ov:
+            ov_fallback_model = proj_ov.get("model", fallback_model)
+            ov_fallback_effort = proj_ov.get("effort", fallback_effort)
+        elif glob_ov and tier_source != "project-tier":
+            ov_fallback_model = glob_ov.get("model", base_model)
+            ov_fallback_effort = glob_ov.get("effort", base_effort)
+        else:
+            ov_fallback_model = base_model
+            ov_fallback_effort = base_effort
+
+        model = call_time_model if call_time_model is not None else ov_fallback_model
+        if active_runner == "native" and is_antigravity_bare_alias(clean_platform, model):
             effort = None
         else:
             effort = call_time_effort if call_time_effort is not None else (
-                base_effort if base_effort is not None else DEFAULT_EFFORT
+                ov_fallback_effort if ov_fallback_effort is not None else DEFAULT_EFFORT
             )
     elif proj_ov:
         source = "project-override"
-        fallback_model = glob_ov.get("model", base_model) if glob_ov and tier_source != "project-tier" else base_model
-        model, effort = _apply_override_layer(clean_platform, proj_ov, fallback_model, base_effort)
+        if proj_ov.get("runner") == "native" and "model" not in proj_ov:
+            resolved_tier = base_tier
+        model, effort = _apply_override_layer(
+            clean_platform,
+            proj_ov,
+            fallback_model,
+            fallback_effort,
+            runner=active_runner,
+        )
     elif tier_source == "project-tier":
         source = "project-tier"
         resolved_tier = base_tier
         model, effort = base_model, base_effort
     elif glob_ov:
         source = "global-override"
-        model, effort = _apply_override_layer(clean_platform, glob_ov, base_model, base_effort)
+        model, effort = _apply_override_layer(
+            clean_platform,
+            glob_ov,
+            base_model,
+            base_effort,
+            runner=active_runner,
+        )
     elif tier_source == "global-tier":
         source = "global-tier"
         resolved_tier = base_tier
@@ -742,8 +1109,13 @@ def resolve_role(
         "model": model,
         "effort": effort,
         "tier": resolved_tier,
+        "runner": active_runner,
         "source": source,
     }
+    if active_runner != "native":
+        runner_cfg = effective_runners.get(active_runner)
+        result["runner_config"] = copy.deepcopy(runner_cfg) if runner_cfg is not None else None
+
     if clean_platform == "antigravity":
         alias_tier = resolved_tier
         if alias_tier is None:
@@ -801,6 +1173,15 @@ def resolve_all(
     if project_cfg and "preset" in project_cfg:
         effective_preset = project_cfg["preset"]
 
+    effective_sv = _effective_schema_version(global_cfg, project_cfg)
+    effective_runners = resolve_runners(
+        cwd_path,
+        global_cfg=global_cfg,
+        project_cfg=project_cfg,
+        home=home,
+        _layers_loaded=True,
+    )
+
     resolved_platforms = {
         plat: {
             role: resolve_role(
@@ -818,7 +1199,7 @@ def resolve_all(
     }
 
     return {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": effective_sv,
         "cwd": str(cwd_path),
         "repo_slug": memory.repo_slug(cwd_path),
         "global_path": str(global_path),
@@ -826,6 +1207,7 @@ def resolve_all(
         "global_exists": global_path.is_file(),
         "project_exists": project_path.is_file(),
         "effective_preset": effective_preset,
+        "runners": effective_runners,
         "platforms": resolved_platforms,
     }
 
@@ -959,6 +1341,7 @@ def set_override(
     platform: str,
     role: str,
     *,
+    runner: str | None = None,
     model: str | None = None,
     effort: str | None = None,
     clear: bool = False,
@@ -966,14 +1349,14 @@ def set_override(
     cwd: str | Path = ".",
     home: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Pin or clear a per-platform per-role override."""
+    """Pin or clear a per-platform per-role override (native or external runner)."""
     clean_platform = validate_platform(platform)
     clean_role = validate_role(role)
     target, cfg = _load_target_for_write(scope, cwd, home=home)
 
     if clear:
-        if model is not None or effort is not None:
-            raise ValueError("Cannot combine --clear with --model or --effort")
+        if runner is not None or model is not None or effort is not None:
+            raise ValueError("Cannot combine --clear with --runner, --model, or --effort")
         overrides = cfg.get("overrides")
         if isinstance(overrides, dict) and isinstance(overrides.get(clean_platform), dict):
             overrides[clean_platform].pop(clean_role, None)
@@ -991,15 +1374,49 @@ def set_override(
             "path": str(target),
         }
 
-    if model is None:
-        if effort is None:
-            raise ValueError("Must specify --model or --clear")
-        clean_effort = validate_effort(effort)
-        entry: dict[str, str] = {"effort": clean_effort}
-        clean_model = None
+    if runner is None and model is None and effort is None:
+        raise ValueError("Must specify at least one of --runner, --model, --effort, or --clear")
+
+    clean_runner: str | None = None
+    if runner is not None:
+        if runner == "native":
+            clean_runner = "native"
+        else:
+            clean_runner = validate_runner_name(runner)
+            if scope == "global":
+                available = cfg.get("runners") or {}
+            else:
+                global_cfg = load_config_layer("global", cwd, home=home)
+                available = resolve_runners(
+                    cwd,
+                    global_cfg=global_cfg,
+                    project_cfg=cfg,
+                    home=home,
+                    _layers_loaded=True,
+                )
+            if clean_runner not in available:
+                raise ValueError(
+                    f"Unknown runner {clean_runner!r} in {scope} effective runners; "
+                    "register it first with runner-add"
+                )
+
+    is_external = clean_runner is not None and clean_runner != "native"
+    entry: dict[str, str] = {}
+    if clean_runner is not None:
+        entry["runner"] = clean_runner
+        cfg["schema_version"] = 2
+
+    if model is not None:
+        if is_external:
+            clean_model, clean_effort = validate_external_model_id(model, effort)
+        else:
+            clean_model, clean_effort = validate_model_id(clean_platform, model, effort)
+        entry["model"] = clean_model
+        if clean_effort is not None:
+            entry["effort"] = clean_effort
     else:
-        clean_model, clean_effort = validate_model_id(clean_platform, model, effort)
-        entry = {"model": clean_model}
+        clean_model = None
+        clean_effort = validate_effort(effort) if effort is not None else None
         if clean_effort is not None:
             entry["effort"] = clean_effort
 
@@ -1010,9 +1427,147 @@ def set_override(
         "scope": scope,
         "platform": clean_platform,
         "role": clean_role,
+        "runner": clean_runner,
         "model": clean_model,
         "effort": clean_effort,
         "path": str(target),
+    }
+
+
+def runner_add(
+    name: str,
+    *,
+    adapter: str = "dsh",
+    binary: str | None = None,
+    profile: str | None = None,
+    api_key_env: str | None = None,
+    extra_env_passthrough: list[str] | tuple[str, ...] | None = None,
+    timeout_seconds: int | None = None,
+    on_error: str | None = None,
+    allow_git_mode: bool = False,
+    scope: str = "global",
+    cwd: str | Path = ".",
+    home: str | Path | None = None,
+) -> dict[str, Any]:
+    """Register or update an external CLI runner in `global` or `project` models.json (schema_version=2)."""
+    clean_name = validate_runner_name(name)
+    raw_entry: dict[str, Any] = {
+        "adapter": adapter,
+        "binary": DEFAULT_RUNNER_BINARY if binary is None else binary,
+        "profile": DEFAULT_RUNNER_PROFILE if profile is None else profile,
+        "extra_env_passthrough": (
+            [] if extra_env_passthrough is None else list(extra_env_passthrough)
+        ),
+        "timeout_seconds": (
+            DEFAULT_RUNNER_TIMEOUT if timeout_seconds is None else timeout_seconds
+        ),
+        "on_error": DEFAULT_RUNNER_ON_ERROR if on_error is None else on_error,
+        "allow_git_mode": allow_git_mode,
+    }
+    if api_key_env is not None:
+        raw_entry["api_key_env"] = api_key_env
+
+    clean_entry = _validate_runner_entry(clean_name, raw_entry)
+    target, cfg = _load_target_for_write(scope, cwd, home=home)
+    cfg["schema_version"] = 2
+    cfg.setdefault("runners", {})[clean_name] = clean_entry
+    _save_validated_config(target, cfg)
+    return {
+        "action": "runner-add",
+        "scope": scope,
+        "name": clean_name,
+        "runner": clean_entry,
+        "path": str(target),
+    }
+
+
+def _find_runner_references(cfg: dict[str, Any] | None, runner_name: str) -> list[str]:
+    refs: list[str] = []
+    overrides = (cfg or {}).get("overrides")
+    if not isinstance(overrides, dict):
+        return refs
+    for plat, role_map in overrides.items():
+        if not isinstance(role_map, dict):
+            continue
+        for role, ov in role_map.items():
+            if isinstance(ov, dict) and ov.get("runner") == runner_name:
+                refs.append(f"{plat}.{role}")
+    return refs
+
+
+def runner_remove(
+    name: str,
+    *,
+    force: bool = False,
+    scope: str = "global",
+    cwd: str | Path = ".",
+    home: str | Path | None = None,
+) -> dict[str, Any]:
+    """Remove an external CLI runner unless still referenced by overrides (unless `force=True`)."""
+    clean_name = validate_runner_name(name)
+    target = config_path(scope, cwd, home=home)
+    cfg = load_config_layer(scope, cwd, home=home, strict=True)
+    runners = (cfg or {}).get("runners")
+    if not isinstance(runners, dict) or clean_name not in runners:
+        raise ValueError(f"Runner {clean_name!r} is not defined in {scope} scope")
+
+    refs = [f"{scope}:{ref}" for ref in _find_runner_references(cfg, clean_name)]
+    if scope == "global":
+        project_cfg = load_config_layer("project", cwd, home=home)
+        proj_runners = (project_cfg or {}).get("runners")
+        has_project_shadow = isinstance(proj_runners, dict) and clean_name in proj_runners
+        if project_cfg and not has_project_shadow:
+            refs.extend(
+                f"project:{ref}" for ref in _find_runner_references(project_cfg, clean_name)
+            )
+
+    if refs and not force:
+        raise ValueError(
+            f"Cannot remove runner {clean_name!r}; still referenced by override(s): "
+            f"{', '.join(refs)}. Clear those overrides first or pass --force."
+        )
+
+    assert cfg is not None
+    runners.pop(clean_name, None)
+    if not runners:
+        cfg.pop("runners", None)
+    _save_validated_config(target, cfg)
+    return {
+        "action": "runner-remove",
+        "scope": scope,
+        "name": clean_name,
+        "forced": bool(force and refs),
+        "dangling_references": refs,
+        "path": str(target),
+    }
+
+
+def runner_list(
+    cwd: str | Path = ".",
+    *,
+    home: str | Path | None = None,
+) -> dict[str, Any]:
+    """List merged effective external CLI runners and their config layer sources."""
+    cwd_path = Path(cwd).expanduser().resolve()
+    global_cfg = load_config_layer("global", cwd_path, home=home)
+    project_cfg = load_config_layer("project", cwd_path, home=home)
+    effective = resolve_runners(
+        cwd_path,
+        global_cfg=global_cfg,
+        project_cfg=project_cfg,
+        home=home,
+        _layers_loaded=True,
+    )
+    proj_runners = (project_cfg or {}).get("runners") or {}
+    return {
+        "cwd": str(cwd_path),
+        "repo_slug": memory.repo_slug(cwd_path),
+        "schema_version": _effective_schema_version(global_cfg, project_cfg),
+        "runners": effective,
+        "sources": {
+            name: ("project" if name in proj_runners else "global")
+            for name in effective
+        },
     }
 
 
@@ -1037,15 +1592,16 @@ def reset_config(
     return {"action": "reset", "scope": scope, "removed": removed}
 
 
-def _import_agents():
-    """Import `agents.py` from sibling `paddock_core/` or repo `core/config/` when available."""
+def _import_sibling_module(module_name: str):
+    """Import `<module_name>.py` from sibling `paddock_core/` or repo `core/config/` when available."""
     here = Path(__file__).resolve().parent
-    sibling = here / "agents.py"
+    sibling = here / f"{module_name}.py"
     if not sibling.is_file():
         return None
     resolved_sibling = sibling.resolve()
+    local_alias = f"paddock_{module_name}_local"
     if (here / "memory.py").is_file():
-        for key in ("agents", "paddock_agents_local"):
+        for key in (module_name, local_alias):
             existing = sys.modules.get(key)
             existing_file = getattr(existing, "__file__", None)
             if existing is not None and existing_file:
@@ -1054,20 +1610,54 @@ def _import_agents():
                         return existing
                 except OSError:
                     pass
-        spec = importlib.util.spec_from_file_location("paddock_agents_local", resolved_sibling)
+        spec = importlib.util.spec_from_file_location(local_alias, resolved_sibling)
         if spec is None or spec.loader is None:
-            raise ImportError(f"Unable to load agents module from {resolved_sibling}")
+            raise ImportError(f"Unable to load {module_name} module from {resolved_sibling}")
         mod = importlib.util.module_from_spec(spec)
-        sys.modules["paddock_agents_local"] = mod
+        sys.modules[local_alias] = mod
         spec.loader.exec_module(mod)
         return mod
 
     repo_root = here.parents[1]
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
-    from core.config import agents  # type: ignore[import-not-found]
+    return importlib.import_module(f"core.config.{module_name}")
 
-    return agents
+
+def _import_agents():
+    """Import `agents.py` from sibling `paddock_core/` or repo `core/config/` when available."""
+    return _import_sibling_module("agents")
+
+
+def _import_runner():
+    """Import `runner.py` from sibling `paddock_core/` or repo `core/config/` when available."""
+    return _import_sibling_module("runner")
+
+
+def test_runner(
+    name: str,
+    cwd: str | Path = ".",
+    *,
+    home: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run preflight checks and a minimal smoke test for configured runner `name`."""
+    clean_name = validate_runner_name(name)
+    runners = resolve_runners(cwd, home=home)
+    if clean_name not in runners:
+        raise ValueError(
+            f"Unknown runner {clean_name!r}; register it first with runner-add"
+        )
+    runner_mod = _import_runner()
+    if runner_mod is None or not hasattr(runner_mod, "test_runner"):
+        raise RuntimeError(
+            "Runner execution wrapper (runner.py) is not installed yet; sync after core/config/runner.py is added."
+        )
+    return runner_mod.test_runner(
+        clean_name,
+        runner_config=runners[clean_name],
+        cwd=cwd,
+        home=home,
+    )
 
 
 def apply_models(
@@ -1112,21 +1702,66 @@ def _format_show_text(summary: dict[str, Any]) -> str:
     for plat, role_map in summary["platforms"].items():
         lines.append("")
         lines.append(f"[{plat}]")
+        runner_w = max(
+            12,
+            max(len(str(role_map[role].get("runner", "native"))) for role in ROLES) + 2,
+        )
         if plat == "antigravity":
-            lines.append("  role         model               effort   swarm_model                subagent_alias  source")
+            model_w = max(20, max(len(str(role_map[role]["model"])) for role in ROLES) + 2)
+            swarm_w = max(27, max(len(str(role_map[role]["swarm_model"])) for role in ROLES) + 2)
+            alias_w = max(16, max(len(str(role_map[role]["subagent_alias"])) for role in ROLES) + 2)
+            lines.append(
+                f"  {'role':<12} {'runner':<{runner_w}} {'model':<{model_w}} "
+                f"{'effort':<8} {'swarm_model':<{swarm_w}} {'subagent_alias':<{alias_w}} source"
+            )
             for role in ROLES:
                 r = role_map[role]
                 eff = r["effort"] or "-"
+                runner_name = str(r.get("runner", "native"))
                 lines.append(
-                    f"  {role:<12} {r['model']:<19} {eff:<8} "
-                    f"{r['swarm_model']:<26} {r['subagent_alias']:<15} {r['source']}"
+                    f"  {role:<12} {runner_name:<{runner_w}} {r['model']:<{model_w}} "
+                    f"{eff:<8} {r['swarm_model']:<{swarm_w}} {r['subagent_alias']:<{alias_w}} {r['source']}"
                 )
         else:
-            lines.append("  role         model                        effort   source")
+            model_w = max(29, max(len(str(role_map[role]["model"])) for role in ROLES) + 2)
+            lines.append(
+                f"  {'role':<12} {'runner':<{runner_w}} {'model':<{model_w}} {'effort':<8} source"
+            )
             for role in ROLES:
                 r = role_map[role]
                 eff = r["effort"] or "-"
-                lines.append(f"  {role:<12} {r['model']:<28} {eff:<8} {r['source']}")
+                runner_name = str(r.get("runner", "native"))
+                lines.append(
+                    f"  {role:<12} {runner_name:<{runner_w}} {r['model']:<{model_w}} "
+                    f"{eff:<8} {r['source']}"
+                )
+    return "\n".join(lines)
+
+
+def _format_runner_list_text(res: dict[str, Any]) -> str:
+    runners = res.get("runners") or {}
+    sources = res.get("sources") or {}
+    lines = [
+        f"Paddock External Runners (schema v{res['schema_version']}, slug={res['repo_slug']})",
+    ]
+    if not runners:
+        lines.append("  (none configured)")
+        return "\n".join(lines)
+    name_w = max(12, max(len(n) for n in runners) + 2)
+    prof_w = max(10, max(len(str(spec.get("profile", DEFAULT_RUNNER_PROFILE))) for spec in runners.values()) + 2)
+    key_w = max(13, max(len(str(spec.get("api_key_env") or "-")) for spec in runners.values()) + 2)
+    lines.append(
+        f"  {'name':<{name_w}} {'adapter':<9} {'profile':<{prof_w}} "
+        f"{'api_key_env':<{key_w}} {'timeout':<8} {'on_error':<17} {'git':<5} source"
+    )
+    for name, spec in runners.items():
+        api_key_env = spec.get("api_key_env") or "-"
+        git_flag = "yes" if spec.get("allow_git_mode") else "no"
+        lines.append(
+            f"  {name:<{name_w}} {spec['adapter']:<9} {spec.get('profile', DEFAULT_RUNNER_PROFILE):<{prof_w}} "
+            f"{api_key_env:<{key_w}} {spec['timeout_seconds']:<8} "
+            f"{spec['on_error']:<17} {git_flag:<5} {sources.get(name, 'global')}"
+        )
     return "\n".join(lines)
 
 
@@ -1172,16 +1807,74 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tier.add_argument("--cwd", default=".")
     p_tier.add_argument("--json", action="store_true")
 
-    p_ov = sub.add_parser("set-override", help="Pin or clear a per-platform per-role model override")
+    p_ov = sub.add_parser(
+        "set-override",
+        help="Pin or clear a per-platform per-role override (model, effort, or runner)",
+    )
     p_ov.add_argument("platform", choices=PLATFORMS)
     p_ov.add_argument("role", choices=ROLES)
-    ov_group = p_ov.add_mutually_exclusive_group(required=True)
-    ov_group.add_argument("--model", default=None)
-    ov_group.add_argument("--clear", action="store_true")
+    p_ov.add_argument("--runner", default=None, help="Runner name or 'native'")
+    p_ov.add_argument("--model", default=None)
     p_ov.add_argument("--effort", choices=EFFORTS, default=None)
+    p_ov.add_argument("--clear", action="store_true")
     p_ov.add_argument("--scope", choices=("global", "project"), default="global")
     p_ov.add_argument("--cwd", default=".")
     p_ov.add_argument("--json", action="store_true")
+
+    p_radd = sub.add_parser("runner-add", help="Register or update an external CLI runner")
+    p_radd.add_argument("name", help="Runner name (^[a-z0-9][a-z0-9._-]{1,63}$, not 'native')")
+    p_radd.add_argument("--adapter", default="dsh", help="Runner adapter type (default: dsh)")
+    p_radd.add_argument("--binary", default=None, help="Executable name or absolute path (default: dsh)")
+    p_radd.add_argument("--profile", default=None, help="Adapter profile name (default: headless)")
+    p_radd.add_argument("--api-key-env", default=None, metavar="VAR", help="Env var holding API key")
+    p_radd.add_argument(
+        "--extra-env",
+        dest="extra_env_passthrough",
+        action="extend",
+        nargs="+",
+        default=None,
+        metavar="VAR",
+        help="Additional env var name(s) to require and pass through",
+    )
+    p_radd.add_argument(
+        "--timeout",
+        dest="timeout_seconds",
+        type=int,
+        default=None,
+        metavar="SEC",
+        help="Execution timeout in seconds (clamped to 30..3600, default: 600)",
+    )
+    p_radd.add_argument(
+        "--on-error",
+        choices=RUNNER_ON_ERROR_MODES,
+        default=None,
+        help="Failure policy: block (default) or fallback_native",
+    )
+    p_radd.add_argument(
+        "--allow-git-mode",
+        action="store_true",
+        default=False,
+        help="Allow external runner execution for Mode: git tasks",
+    )
+    p_radd.add_argument("--scope", choices=("global", "project"), default="global")
+    p_radd.add_argument("--cwd", default=".")
+    p_radd.add_argument("--json", action="store_true")
+
+    p_rrem = sub.add_parser("runner-remove", help="Remove a configured external CLI runner")
+    p_rrem.add_argument("name", help="Runner name to remove")
+    p_rrem.add_argument("--force", action="store_true", help="Remove even if referenced by overrides")
+    p_rrem.add_argument("--scope", choices=("global", "project"), default="global")
+    p_rrem.add_argument("--cwd", default=".")
+    p_rrem.add_argument("--json", action="store_true")
+
+    p_rlist = sub.add_parser("runner-list", help="List merged effective external CLI runners")
+    p_rlist.add_argument("--cwd", default=".")
+    p_rlist.add_argument("--json", action="store_true")
+
+    p_rtest = sub.add_parser("runner-test", help="Preflight and smoke-test a configured external CLI runner")
+    p_rtest.add_argument("name", help="Runner name to test")
+    p_rtest.add_argument("--cwd", default=".")
+    p_rtest.add_argument("--json", action="store_true")
 
     p_reset = sub.add_parser("reset", help="Remove custom config and restore balanced defaults")
     p_reset.add_argument("--scope", choices=("global", "project", "all"), default="global")
@@ -1214,6 +1907,27 @@ def main(argv: list[str] | None = None) -> int:
                 print(_format_show_text(res))
             return 0
 
+        if args.command == "runner-list":
+            res = runner_list(args.cwd)
+            if use_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(_format_runner_list_text(res))
+            return 0
+
+        if args.command == "runner-test":
+            res = test_runner(args.name, cwd=args.cwd)
+            ok = bool(res.get("ok")) if "ok" in res else res.get("status") == "OK"
+            if use_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                if ok:
+                    print(res.get("message") or "OK")
+                else:
+                    err_msg = res.get("error") or res.get("summary") or res.get("status") or "failed"
+                    print(f"error: {err_msg}", file=sys.stderr)
+            return 0 if ok else 1
+
         if args.command == "preset":
             res = set_preset(args.preset_name, scope=args.scope, cwd=args.cwd)
         elif args.command == "set-provider":
@@ -1233,9 +1947,31 @@ def main(argv: list[str] | None = None) -> int:
             res = set_override(
                 args.platform,
                 args.role,
+                runner=args.runner,
                 model=args.model,
                 effort=args.effort,
                 clear=args.clear,
+                scope=args.scope,
+                cwd=args.cwd,
+            )
+        elif args.command == "runner-add":
+            res = runner_add(
+                args.name,
+                adapter=args.adapter,
+                binary=args.binary,
+                profile=args.profile,
+                api_key_env=args.api_key_env,
+                extra_env_passthrough=args.extra_env_passthrough,
+                timeout_seconds=args.timeout_seconds,
+                on_error=args.on_error,
+                allow_git_mode=args.allow_git_mode,
+                scope=args.scope,
+                cwd=args.cwd,
+            )
+        elif args.command == "runner-remove":
+            res = runner_remove(
+                args.name,
+                force=args.force,
                 scope=args.scope,
                 cwd=args.cwd,
             )

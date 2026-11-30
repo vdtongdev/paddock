@@ -422,6 +422,8 @@ def test_models_delegation_and_memory_absent_from_public_cli(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     paddock_home = tmp_path / "paddock_home"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
     monkeypatch.setenv("PADDOCK_HOME", str(paddock_home))
 
     assert cli.main(["models", "show", "--json"]) == 0
@@ -432,6 +434,80 @@ def test_models_delegation_and_memory_absent_from_public_cli(
     assert cli.main(["models", "--help"]) == 0
     models_help = capsys.readouterr().out
     assert "show" in models_help
+    assert "runner-list" in models_help
+    assert "runner-add" in models_help
+
+    # `paddock models runner-list` and `paddock models runner-add` delegate to models.py
+    assert cli.main(["models", "runner-list", "--cwd", str(work_dir), "--json"]) == 0
+    empty_runners = json.loads(capsys.readouterr().out)
+    assert empty_runners["schema_version"] == 1
+    assert empty_runners["runners"] == {}
+
+    assert cli.main(["models", "runner-list", "--cwd", str(work_dir)]) == 0
+    empty_text = capsys.readouterr().out
+    assert "Paddock External Runners" in empty_text
+    assert "(none configured)" in empty_text
+
+    assert (
+        cli.main(
+            [
+                "models",
+                "runner-add",
+                "svisor-dsh",
+                "--adapter",
+                "dsh",
+                "--binary",
+                "dsh",
+                "--profile",
+                "headless",
+                "--api-key-env",
+                "SVISOR_API_KEY",
+                "--extra-env",
+                "SVISOR_BASE_URL",
+                "--timeout",
+                "120",
+                "--on-error",
+                "fallback_native",
+                "--allow-git-mode",
+                "--scope",
+                "project",
+                "--cwd",
+                str(work_dir),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    add_payload = json.loads(capsys.readouterr().out)
+    assert add_payload["action"] == "runner-add"
+    assert add_payload["scope"] == "project"
+    assert add_payload["name"] == "svisor-dsh"
+    assert add_payload["runner"] == {
+        "adapter": "dsh",
+        "binary": "dsh",
+        "profile": "headless",
+        "api_key_env": "SVISOR_API_KEY",
+        "extra_env_passthrough": ["SVISOR_BASE_URL"],
+        "timeout_seconds": 120,
+        "on_error": "fallback_native",
+        "allow_git_mode": True,
+    }
+
+    assert cli.main(["models", "runner-list", "--cwd", str(work_dir), "--json"]) == 0
+    listed_json = json.loads(capsys.readouterr().out)
+    assert listed_json["schema_version"] == 2
+    assert listed_json["sources"] == {"svisor-dsh": "project"}
+    assert listed_json["runners"]["svisor-dsh"]["api_key_env"] == "SVISOR_API_KEY"
+
+    assert cli.main(["models", "runner-list", "--cwd", str(work_dir)]) == 0
+    listed_text = capsys.readouterr().out
+    assert "svisor-dsh" in listed_text
+    assert "SVISOR_API_KEY" in listed_text
+    assert "fallback_native" in listed_text
+    assert "project" in listed_text
+
+    assert cli.main(["models", "runner-add", "native", "--cwd", str(work_dir)]) == 1
+    assert "error:" in capsys.readouterr().err
 
     # `paddock memory` must fail and never appear among public CLI commands
     parser = cli._build_parser()
@@ -479,6 +555,7 @@ def test_wheel_bundle_fallback_and_verify_bundle_integrity(
     installed_plugin = fake_home / ".gemini" / "config" / "plugins" / "paddock"
     assert (installed_plugin / "plugin.json").is_file()
     assert (installed_plugin / "agents" / "paddock-implementer.md").is_file()
+    assert (installed_plugin / "scripts" / "paddock_core" / "runner.py").is_file()
 
     # install_targets auto-resolves _bundle/ outside any repo
     res = installer.install_targets(platform="antigravity", home_dir=fake_home)
@@ -489,11 +566,13 @@ def test_wheel_bundle_fallback_and_verify_bundle_integrity(
     for rel_missing in (
         "platforms/antigravity/plugin.json",
         "platforms/antigravity/scripts/paddock_core/mcp_server.py",
+        "platforms/antigravity/scripts/paddock_core/runner.py",
         "platforms/antigravity/scripts/paddock_core/worktree.py",
         "platforms/antigravity/scripts/paddock_core/worktree_mcp_server.py",
         "platforms/claude/.claude-plugin/plugin.json",
         ".claude-plugin/marketplace.json",
         "platforms/claude/scripts/paddock_core/agents.py",
+        "platforms/claude/scripts/paddock_core/runner.py",
         "platforms/claude/scripts/paddock_core/worktree.py",
         "platforms/claude/scripts/paddock_core/worktree_mcp_server.py",
         "core/skills/paddock-models/SKILL.md",

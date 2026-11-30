@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Opt-in `schema_version: 2` External CLI Runners in `core/config/models.py` (`SUPPORTED_SCHEMA_VERSIONS = (1, 2)`), supporting `runners.<name>` configuration (`adapter`, `binary`, `profile`, `api_key_env`, `extra_env_passthrough`, `timeout_seconds`, `on_error`, `allow_git_mode`), `overrides.<platform>.<role>.runner` bindings (including `runner: "native"` project opt-outs), `resolve_runners()`, and CLI subcommands (`runner-add`, `runner-remove`, `runner-list`, `runner-test`, `set-override --runner`, and the `runner` column in `show`) via `paddock models ...` and `scripts/models.py`.
+- Zero-dependency Python 3.12+ stdlib runner wrapper and extensible adapter registry in `core/config/runner.py` (`RunnerAdapter`, `AdapterInvocation`, `ADAPTER_REGISTRY`, `DshAdapter`, `execute_task`, `test_runner`) supporting `@deepseek-ai/dsh` (`--profile headless`, `cordis.patch.yml` / capability-probed `--model` and `--effort`, Windows `.cmd`/`.exe` resolution, stdin + temp UTF-8 prompt fallback above Windows `CreateProcess` limits, pre/post git `changed_files` + `git diff --stat` capture, `<PADDOCK_HOME>/logs/runners/` logs, and `WORKER_SCHEMA` JSON output).
+- Unit, integration, hook, workflow, CLI, and sync drift tests (`tests/test_runner.py` plus extensions to `tests/test_models_config.py`, `tests/test_agents_standard.py`, `tests/test_sync_drift.py`, `tests/test_paddock_cli.py`, `tests/test_agy_hooks.py`, `tests/test_agy_workflow.py`, and `tests/test_claude_hooks.py`).
+
+### Changed
+- Updated `core/config/agents.py` and `core/skills/paddock-models/SKILL.md` to annotate bound Claude static profiles (`<role>.md` and `builder.md` with `<!-- paddock:external-runner ... -->` routing directives while preserving fallback frontmatter `model:` and byte-identical native output) and document interactive `runner-add`, `runner-remove`, `runner-test`, and `set-override --runner` workflows.
+- Integrated External CLI Runners into Claude Code (`platforms/claude/hooks/hooks.json`, `platforms/claude/scripts/claude_hooks.py`, `platforms/claude/skills/orchestrating/SKILL.md`) via `SessionStart` summaries and `PreToolUse` `Bash`/`Agent` gating, and into Antigravity (`platforms/antigravity/workflows/build_plan.py`, `platforms/antigravity/hooks.json`, `platforms/antigravity/scripts/agy_hooks.py`, `platforms/antigravity/rules/AGENTS.md`, `platforms/antigravity/skills/orchestrating/SKILL.md`) via `run_build_loop(..., runner_fn=...)` and `PreToolUse` `run_command` gating.
+- Updated `scripts/sync.py` (`CORE_CONFIG_FILES`) and `paddock/installer.py` (`_REQUIRED_ANTIGRAVITY_ASSETS`, `_REQUIRED_BUNDLE_ASSETS`) to sync, bundle, and validate `runner.py` across `platforms/{antigravity,claude}/scripts/paddock_core/` and `skills/paddock-models/SKILL.md`; updated `README.md` with `core/config/runner.py` layout and `schema_version: 2` documentation.
+
+### Security
+- Enforced env-var-only secrets (`api_key_env`, `extra_env_passthrough` validated against `^[A-Z_][A-Z0-9_]{0,63}$`, rejecting raw API keys/tokens) and automatic `[REDACTED]` scrubbing across runner logs, `evidence`, and `WORKER_SCHEMA` JSON outputs in `core/config/models.py` and `core/config/runner.py`.
+- Enforced `shell=False` argv execution, rejected unsupported v1 adapters/reserved fields (`provider`, `argv_template`), unsafe characters, bare drive roots, symlink/junction escapes, and Windows OneDrive/cloud reparse-point `realpath` `EPERM` workspaces, and kept `on_error: "block"` fail-closed and `allow_git_mode: false` (`Mode: git` routed to native `implementer`) by default.
+
 ## [0.3.2] - 2026-11-26
 
 ### Fixed

@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import ast
+import datetime
 import inspect
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
 from core.config import models
 from core.memory import memory
+from platforms.antigravity.scripts import agy_hooks
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_PATH = REPO_ROOT / "platforms" / "antigravity" / "workflows" / "build_plan.py"
@@ -424,3 +430,460 @@ def test_corrupt_models_json_falls_back_to_default_aliases(
         ("paddock-generalist", "flash"),
         ("paddock-verifier", "pro"),
     ]
+
+
+def _init_git_repo_and_worktree(base_dir: Path, slug: str = "wt-wf") -> tuple[Path, Path]:
+    repo = base_dir / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    wt = repo / ".worktrees" / slug
+    exclude_file = repo / ".git" / "info" / "exclude"
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    existing_excl = exclude_file.read_text(encoding="utf-8") if exclude_file.is_file() else ""
+    if ".worktrees/" not in existing_excl:
+        exclude_file.write_text(existing_excl + ".worktrees/\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-b", f"feat/{slug}", str(wt)],
+        check=True,
+        capture_output=True,
+    )
+    return repo, wt
+
+
+def _create_workflow_mock_dsh(bin_dir: Path, state_dir: Path) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    py_path = bin_dir / "mock_dsh_wf.py"
+    py_path.write_text(
+        f"""
+import json
+import os
+import pathlib
+import sys
+
+STATE_DIR = pathlib.Path({json.dumps(str(state_dir))})
+args = sys.argv[1:]
+if "--help" in args:
+    print("usage: dsh\\n  --profile <name>\\n  --patch <file>\\n  --model <model>\\n  --effort <effort>")
+    sys.exit(0)
+
+prompt = sys.stdin.read() if args and args[-1] == "-" else (args[-1] if args else "")
+inv_file = STATE_DIR / "invocations.jsonl"
+with inv_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"cwd": str(pathlib.Path.cwd().resolve()), "args": args, "prompt": prompt}}) + "\\n")
+
+count_file = STATE_DIR / "count.txt"
+count = int(count_file.read_text(encoding="utf-8")) + 1 if count_file.is_file() else 1
+count_file.write_text(str(count), encoding="utf-8")
+
+mode = os.environ.get("WF_MOCK_DSH_MODE", "edit")
+if mode == "always_fail":
+    print("persistent runner failure", file=sys.stderr)
+    sys.exit(1)
+if mode == "flaky_once" and count == 1:
+    print("transient runner failure", file=sys.stderr)
+    sys.exit(1)
+
+target_rel = os.environ.get("WF_MOCK_DSH_TARGET", "src/feature.py")
+target = pathlib.Path(target_rel)
+target.parent.mkdir(parents=True, exist_ok=True)
+target.write_text(f"generated_call={{count}}\\n", encoding="utf-8")
+print("OK")
+sys.exit(0)
+""".lstrip("\n"),
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        shim = bin_dir / "dsh.cmd"
+        shim.write_text(f'@echo off\r\n"{sys.executable}" "{py_path}" %*\r\n', encoding="utf-8")
+        return shim
+    shim = bin_dir / "dsh"
+    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{py_path}" "$@"\n', encoding="utf-8")
+    shim.chmod(0o755)
+    return shim
+
+
+def test_build_plan_mock_dsh_worktree_confinement_gate2_verifier_and_git_routing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paddock_home = tmp_path / "paddock"
+    monkeypatch.setenv("PADDOCK_HOME", str(paddock_home))
+    monkeypatch.setenv("SVISOR_API_KEY", "sk-wf-secret-value-999")
+    monkeypatch.setenv("WF_MOCK_DSH_MODE", "edit")
+    monkeypatch.setenv("WF_MOCK_DSH_TARGET", "src/feature.py")
+
+    repo, wt = _init_git_repo_and_worktree(tmp_path)
+    state_dir = tmp_path / "dsh_state"
+    mock_dsh = _create_workflow_mock_dsh(tmp_path / "bin", state_dir)
+
+    models.runner_add(
+        "svisor-dsh",
+        adapter="dsh",
+        binary=str(mock_dsh),
+        api_key_env="SVISOR_API_KEY",
+        allow_git_mode=False,
+        on_error="block",
+        scope="global",
+        cwd=wt,
+        home=paddock_home,
+    )
+    models.set_override(
+        "antigravity",
+        "implementer",
+        runner="svisor-dsh",
+        model="allard-flash",
+        effort="medium",
+        scope="project",
+        cwd=wt,
+        home=paddock_home,
+    )
+
+    plan_file = wt / "docs" / "plans" / "feat.md"
+    plan_file.parent.mkdir(parents=True, exist_ok=True)
+    plan_file.write_text(
+        """# Feature Plan
+
+### Task 1 — Implement Feature
+- **Agent:** paddock-implementer
+- **Files:** src/feature.py
+- **Scope:** Add feature inside worktree.
+- **Acceptance:** `python -m pytest -q` passes.
+
+### Task 2 — Commit Changes
+- **Agent:** paddock-implementer
+- **Files:** src/feature.py
+- **Scope:** Mode: git commit feature changes with intent only.
+- **Acceptance:** Changes committed cleanly.
+""",
+        encoding="utf-8",
+    )
+
+    # Gate 2 compatibility: unapproved worktree plan denied, approved worktree plan allowed
+    t_user = datetime.datetime(2026, 11, 30, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    t_past = t_user.timestamp() - 60.0
+    t_future = t_user.timestamp() + 60.0
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": t_user.isoformat().replace("+00:00", "Z"),
+                "content": "go",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(plan_file, (t_future, t_future))
+    deny_gate2 = agy_hooks.handle_pre_tool_use(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo),
+            "transcriptPath": str(transcript),
+            "toolCall": {
+                "name": "run_workflow",
+                "args": {
+                    "ScriptPath": "workflows/build_plan.py",
+                    "Args": {"worktree": str(wt), "plan_path": "docs/plans/feat.md"},
+                },
+            },
+        }
+    )
+    assert deny_gate2["decision"] == "deny" and "Approval Gate 2" in deny_gate2["reason"]
+
+    os.utime(plan_file, (t_past, t_past))
+    allow_gate2 = agy_hooks.handle_pre_tool_use(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(repo),
+            "transcriptPath": str(transcript),
+            "toolCall": {
+                "name": "run_workflow",
+                "args": {
+                    "ScriptPath": "workflows/build_plan.py",
+                    "Args": {"worktree": str(wt), "plan_path": "docs/plans/feat.md"},
+                },
+            },
+        }
+    )
+    assert allow_gate2 == {"decision": "allow"}
+
+    agent_calls: list[dict] = []
+
+    async def fake_agent(prompt=None, schema=None, role=None, type_name="self", workspace="inherit", model=None):
+        agent_calls.append({"type_name": type_name, "model": model, "workspace": workspace, "prompt": prompt or ""})
+        if type_name == "paddock-verifier":
+            return {"verdict": "PASS", "summary": "Verified", "evidence": ["checked"], "unverified": []}
+        return {"status": "DONE", "summary": "Committed", "evidence": ["git ok"], "unverified": []}
+
+    ns = _load_workflow_namespace(
+        {
+            "agent": fake_agent,
+            "WORKSPACES": (str(repo),),
+            "args": {
+                "worktree": str(wt),
+                "plan_path": "docs/plans/feat.md",
+                "plugin_root": str(REPO_ROOT / "platforms" / "antigravity"),
+            },
+        }
+    )
+
+    summary = ns["_workflow_summary"]
+    assert summary["status"] == "PASS"
+    assert [t["task"] for t in summary["tasks"]] == [
+        "Task 1 — Implement Feature",
+        "Task 2 — Commit Changes",
+    ]
+
+    # Mock dsh ran only once (Task 1); Task 2 (Mode: git, allow_git_mode=false) routed natively to agent_fn
+    invocations = [
+        json.loads(line)
+        for line in (state_dir / "invocations.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(invocations) == 1
+    assert Path(invocations[0]["cwd"]).resolve() == wt.resolve()
+    assert "--model" in invocations[0]["args"] and "allard-flash" in invocations[0]["args"]
+
+    # Args.worktree confinement: edited file lives only inside wt, main checkout stays clean
+    assert (wt / "src" / "feature.py").is_file()
+    assert not (repo / "src" / "feature.py").exists()
+    main_status = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert main_status.stdout.strip() == ""
+
+    # Verifier received WORKER_SCHEMA fields + changed_files; Task 2 went through native paddock-implementer
+    assert [c["type_name"] for c in agent_calls] == [
+        "paddock-verifier",
+        "paddock-implementer",
+        "paddock-verifier",
+    ]
+    verifier_1_prompt = agent_calls[0]["prompt"]
+    assert "Worker reported (DONE):" in verifier_1_prompt
+    assert "Worker evidence:" in verifier_1_prompt
+    assert "runner=svisor-dsh" in verifier_1_prompt
+    assert "log_path=" in verifier_1_prompt
+    assert 'Worker changed_files: ["src/feature.py"]' in verifier_1_prompt
+    assert str(wt) in verifier_1_prompt
+
+    assert agent_calls[1]["model"] == "pro"
+    assert "Mode: git" in agent_calls[1]["prompt"]
+
+    # Runner log exists and redacts SVISOR_API_KEY
+    logs = list((paddock_home / "logs" / "runners").glob("*-implementer.log"))
+    assert len(logs) == 1
+    assert "sk-wf-secret-value-999" not in logs[0].read_text(encoding="utf-8")
+
+    # Plan path outside Args.worktree is rejected without executing mock dsh
+    outside_plan = repo / "docs" / "plans" / "outside.md"
+    outside_plan.parent.mkdir(parents=True, exist_ok=True)
+    outside_plan.write_text(
+        "### Task 1 — Outside\n- **Agent:** paddock-implementer\n- **Files:** src/feature.py\n",
+        encoding="utf-8",
+    )
+    escaped_res = ns["default_runner_fn"](
+        platform="antigravity",
+        role="implementer",
+        cwd=str(wt),
+        prompt="Run outside",
+        plan_path=outside_plan,
+        args_dict={"worktree": str(wt), "plugin_root": str(REPO_ROOT / "platforms" / "antigravity")},
+    )
+    assert escaped_res["status"] == "BLOCKED: env"
+    assert "escapes working directory" in escaped_res["summary"]
+    invocations_after = [
+        json.loads(line)
+        for line in (state_dir / "invocations.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(invocations_after) == 1
+
+
+def test_build_plan_external_runner_fallback_native_and_blocked_env_retry_escalation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    plugin_root = str(REPO_ROOT / "platforms" / "antigravity")
+
+    # 1. FALLBACK_NATIVE (on_error=fallback_native + missing API key) hands off transparently to agent_fn
+    fb_home = tmp_path / "fb_paddock"
+    monkeypatch.setenv("PADDOCK_HOME", str(fb_home))
+    monkeypatch.delenv("MISSING_WORKFLOW_KEY", raising=False)
+    fb_repo, fb_wt = _init_git_repo_and_worktree(tmp_path / "case_fb")
+    fb_state = tmp_path / "fb_state"
+    fb_dsh = _create_workflow_mock_dsh(tmp_path / "fb_bin", fb_state)
+
+    models.runner_add(
+        "fb-dsh",
+        adapter="dsh",
+        binary=str(fb_dsh),
+        api_key_env="MISSING_WORKFLOW_KEY",
+        on_error="fallback_native",
+        scope="global",
+        cwd=fb_wt,
+        home=fb_home,
+    )
+    models.set_override(
+        "antigravity",
+        "implementer",
+        runner="fb-dsh",
+        model="allard-flash",
+        scope="project",
+        cwd=fb_wt,
+        home=fb_home,
+    )
+    fb_plan = fb_wt / "docs" / "plans" / "fb.md"
+    fb_plan.parent.mkdir(parents=True, exist_ok=True)
+    fb_plan.write_text(
+        "### Task 1 — Fallback Task\n- **Agent:** paddock-implementer\n- **Files:** src/a.py\n- **Scope:** Do X.\n- **Acceptance:** Pass.\n",
+        encoding="utf-8",
+    )
+
+    fb_calls: list[tuple[str, str | None]] = []
+
+    async def fb_agent(prompt=None, schema=None, role=None, type_name="self", workspace="inherit", model=None):
+        fb_calls.append((type_name, model))
+        if type_name == "paddock-verifier":
+            return {"verdict": "PASS", "summary": "Verified fallback", "evidence": [], "unverified": []}
+        return {"status": "DONE", "summary": "Native fallback done", "evidence": ["native"], "unverified": []}
+
+    ns_fb = _load_workflow_namespace(
+        {
+            "agent": fb_agent,
+            "WORKSPACES": (str(fb_repo),),
+            "args": {"worktree": str(fb_wt), "plan_path": "docs/plans/fb.md", "plugin_root": plugin_root},
+        }
+    )
+    assert ns_fb["_workflow_summary"]["status"] == "PASS"
+    assert fb_calls == [("paddock-implementer", "pro"), ("paddock-verifier", "pro")]
+    assert not (fb_state / "invocations.jsonl").exists()
+
+    # 2. BLOCKED: env retries once (1/1) and succeeds on retry
+    retry_home = tmp_path / "retry_paddock"
+    monkeypatch.setenv("PADDOCK_HOME", str(retry_home))
+    monkeypatch.setenv("SVISOR_API_KEY", "sk-retry-secret")
+    monkeypatch.setenv("WF_MOCK_DSH_MODE", "flaky_once")
+    monkeypatch.setenv("WF_MOCK_DSH_TARGET", "src/retry_ok.py")
+    retry_repo, retry_wt = _init_git_repo_and_worktree(tmp_path / "case_retry")
+    retry_state = tmp_path / "retry_state"
+    retry_dsh = _create_workflow_mock_dsh(tmp_path / "retry_bin", retry_state)
+
+    models.runner_add(
+        "retry-dsh",
+        adapter="dsh",
+        binary=str(retry_dsh),
+        api_key_env="SVISOR_API_KEY",
+        on_error="block",
+        scope="global",
+        cwd=retry_wt,
+        home=retry_home,
+    )
+    models.set_override(
+        "antigravity",
+        "implementer",
+        runner="retry-dsh",
+        model="allard-flash",
+        scope="project",
+        cwd=retry_wt,
+        home=retry_home,
+    )
+    retry_plan = retry_wt / "docs" / "plans" / "retry.md"
+    retry_plan.parent.mkdir(parents=True, exist_ok=True)
+    retry_plan.write_text(
+        "### Task 1 — Flaky Env Task\n- **Agent:** paddock-implementer\n- **Files:** src/retry_ok.py\n- **Scope:** Do Y.\n- **Acceptance:** Pass.\n",
+        encoding="utf-8",
+    )
+
+    retry_verifier_prompts: list[str] = []
+    retry_agent_types: list[str] = []
+
+    async def retry_agent(prompt=None, schema=None, role=None, type_name="self", workspace="inherit", model=None):
+        retry_agent_types.append(type_name)
+        if type_name == "paddock-verifier":
+            retry_verifier_prompts.append(prompt or "")
+            return {"verdict": "PASS", "summary": "Verified after retry", "evidence": [], "unverified": []}
+        return {"status": "DONE", "summary": "Should not run native", "evidence": [], "unverified": []}
+
+    ns_retry = _load_workflow_namespace(
+        {
+            "agent": retry_agent,
+            "WORKSPACES": (str(retry_repo),),
+            "args": {"worktree": str(retry_wt), "plan_path": "docs/plans/retry.md", "plugin_root": plugin_root},
+        }
+    )
+    assert ns_retry["_workflow_summary"]["status"] == "PASS"
+    assert retry_agent_types == ["paddock-verifier"]
+    assert 'Worker changed_files: ["src/retry_ok.py"]' in retry_verifier_prompts[0]
+    retry_invs = [
+        json.loads(line)
+        for line in (retry_state / "invocations.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(retry_invs) == 2
+    assert "Environment retry (1/1):" in retry_invs[1]["prompt"]
+
+    # 3. Persistent BLOCKED: env escalates to ESCALATED: env after 1/1 retry
+    esc_home = tmp_path / "esc_paddock"
+    monkeypatch.setenv("PADDOCK_HOME", str(esc_home))
+    monkeypatch.setenv("WF_MOCK_DSH_MODE", "always_fail")
+    esc_repo, esc_wt = _init_git_repo_and_worktree(tmp_path / "case_esc")
+    esc_state = tmp_path / "esc_state"
+    esc_dsh = _create_workflow_mock_dsh(tmp_path / "esc_bin", esc_state)
+
+    models.runner_add(
+        "esc-dsh",
+        adapter="dsh",
+        binary=str(esc_dsh),
+        api_key_env="SVISOR_API_KEY",
+        on_error="block",
+        scope="global",
+        cwd=esc_wt,
+        home=esc_home,
+    )
+    models.set_override(
+        "antigravity",
+        "implementer",
+        runner="esc-dsh",
+        model="allard-flash",
+        scope="project",
+        cwd=esc_wt,
+        home=esc_home,
+    )
+    esc_plan = esc_wt / "docs" / "plans" / "esc.md"
+    esc_plan.parent.mkdir(parents=True, exist_ok=True)
+    esc_plan.write_text(
+        "### Task 1 — Persistent Failure\n- **Agent:** paddock-implementer\n- **Files:** src/fail.py\n- **Scope:** Do Z.\n- **Acceptance:** Pass.\n",
+        encoding="utf-8",
+    )
+
+    esc_calls: list[str] = []
+
+    async def esc_agent(prompt=None, schema=None, role=None, type_name="self", workspace="inherit", model=None):
+        esc_calls.append(type_name)
+        return {"verdict": "PASS", "summary": "Should not run", "evidence": [], "unverified": []}
+
+    ns_esc = _load_workflow_namespace(
+        {
+            "agent": esc_agent,
+            "WORKSPACES": (str(esc_repo),),
+            "args": {"worktree": str(esc_wt), "plan_path": "docs/plans/esc.md", "plugin_root": plugin_root},
+        }
+    )
+    assert ns_esc["_workflow_summary"]["status"] == "ESCALATED: env"
+    assert esc_calls == []
+    esc_invs = [
+        json.loads(line)
+        for line in (esc_state / "invocations.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(esc_invs) == 2

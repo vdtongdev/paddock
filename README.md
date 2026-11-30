@@ -97,7 +97,7 @@ paddock uninstall
 
 ## Model Configuration
 
-Configure Paddock's versioned multi-platform model settings (`schema_version: 1`) across all six roles (`generalist`, `implementer`, `ui`, `planner`, `builder`, `verifier`) and five platforms (`antigravity`, `claude`, `codex`, `copilot`, `pi`) without polluting target repositories.
+Configure Paddock's versioned multi-platform model settings (`schema_version: 1` by default; `schema_version: 2` when optional External CLI Runners are enabled) across all six roles (`generalist`, `implementer`, `ui`, `planner`, `builder`, `verifier`) and five platforms (`antigravity`, `claude`, `codex`, `copilot`, `pi`) without polluting target repositories.
 
 - **Interactive chat workflow:** Run `/paddock-models` in Antigravity or Claude Code to inspect current assignments, pick `global` or `project` scope, apply changes, and refresh effective output.
 - **CLI quick-start (`paddock models ...`):**
@@ -167,6 +167,42 @@ On **Antigravity**, `paddock models show --platform antigravity` reports both di
 
 On Claude Code, `apply` writes global defaults into installed static `agents/*.md` profiles, while `claude_hooks.py` reports effective `model/effort` at `SessionStart` and surfaces project-level override mismatches via non-blocking `additionalContext` on `PreToolUse` (`Agent`).
 
+### External CLI Runners (`schema_version: 2`, Opt-In)
+
+Existing `schema_version: 1` configurations continue using native host subagents with zero changes. When you want selected roles (for example `implementer`) to execute through an external headless CLI while keeping orchestration, planning, and verification on your native host subscription, configure **External CLI Runners** (`schema_version: 2`, starting with the **`dsh`** adapter for `@deepseek-ai/dsh` in v1):
+
+- **Register, inspect, test, and remove runners (`paddock models ...` or `/paddock-models`):**
+  ```bash
+  # Register a runner in global or project scope (writes schema_version: 2; defaults: --adapter dsh, --binary dsh, --profile headless, --timeout 600, --on-error block)
+  paddock models runner-add svisor-dsh --adapter dsh --profile headless --api-key-env SVISOR_API_KEY --scope global --cwd /path/to/repo
+
+  # List merged effective runners and config layer sources
+  paddock models runner-list --cwd /path/to/repo
+
+  # Run workspace/binary/env preflight and a "Reply with OK only." smoke invocation
+  paddock models runner-test svisor-dsh --cwd /path/to/repo
+
+  # Bind a role to an external runner (or opt back to native in project scope with --runner native)
+  paddock models set-override claude implementer --runner svisor-dsh --model allard-flash --effort medium --scope global
+  paddock models set-override claude implementer --runner native --scope project --cwd /path/to/repo
+
+  # Update installed static Claude agent profiles after global runner changes
+  paddock models apply --platform claude
+
+  # Remove a runner (requires --force if still referenced by overrides)
+  paddock models runner-remove svisor-dsh --scope global
+  ```
+  *(All runner subcommands accept `--json`; `runner-add` also supports `--binary <path>`, `--extra-env <VAR> ...`, `--timeout <30..3600>`, `--on-error <block|fallback_native>`, and `--allow-git-mode`.)*
+
+- **Security, safety policies, and logs:**
+  - **Env-var-only `api_key_env` (and `--extra-env`):** Store environment variable names matching `^[A-Z_][A-Z0-9_]{0,63}$` (for example `SVISOR_API_KEY`), never raw API keys or bearer tokens. `core/config/runner.py` (`paddock_core/runner.py`) validates non-empty env vars in preflight and redacts secret values (`[REDACTED]`) from logs, `evidence`, and JSON output.
+  - **`on_error` policy:** `block` (default, fail-closed) returns `BLOCKED: env` on preflight, timeout, or CLI errors so native subscription quota is never spent silently; `fallback_native` returns `FALLBACK_NATIVE` (`handoff: "native"`) to fall back to the native platform subagent.
+  - **`allow_git_mode` isolation:** `false` by default so `Mode: git` (commits, pushes, PRs) always routes to the native host `implementer` unless `--allow-git-mode` (`allow_git_mode: true`) is explicitly enabled.
+  - **Argv execution, Windows safety, and logs (`~/.paddock/logs/runners/`):** `runner.py` executes with `shell=False`, rejects bare drive roots and symlink/junction escapes, detects Windows OneDrive/cloud reparse-point directories, routes oversized or multiline `.cmd`/`.bat` prompts via stdin + cleaned-up temporary UTF-8 files, captures `changed_files` and `git diff --stat` (including partial edits on failure/timeout), writes redacted stdout/stderr logs to `~/.paddock/logs/runners/<timestamp>-<role>.log` (under `PADDOCK_HOME`), and outputs `WORKER_SCHEMA` JSON.
+- **Antigravity & Claude Code integration:**
+  - **Antigravity:** `agy_hooks.py` `SessionStart` summarizes external bindings as `role=runner:<name>:<model> (<alias>)`. `workflows/build_plan.py` automatically dispatches bound roles via `runner.py` inside `Args.worktree` (unless overridden to a bare alias in `Args.models` or running `Mode: git` with `allow_git_mode: false`) and feeds `evidence` and `changed_files` into native `paddock-verifier`. Direct `run_command` calls to `runner.py` are validated by `agy_hooks.py` `PreToolUse` (`plan-gate`, `branch-guard`, and `Mode: git`).
+  - **Claude Code:** `claude_hooks.py` `SessionStart` reports bound external runners and dispatch commands, while `paddock models apply --platform claude` annotates bound static agent profiles (`<role>.md` and `builder.md`) while keeping valid fallback frontmatter `model:` for `Mode: git` or `fallback_native`. `PreToolUse` (`Bash`) enforces role binding, `branch-guard`, `plan-gate`/`--mode`, and `Mode: git`, injects matched Paddock traps, and `PreToolUse` (`Agent`) blocks native `Agent` dispatch when `on_error` is `block` (except `Mode: git` when `allow_git_mode: false`). External runner outputs feed directly into native `verifier`.
+
 ## Worktree Isolation (`paddock-worktree` MCP & `paddock worktree` CLI)
 
 Paddock enforces GitHub Flow via `branch-guard` (`PreToolUse` hooks block direct code edits on `main`/`master`). When agent terminal sandboxes restrict writes to `.git/`, the host-side `paddock-worktree` stdio MCP server (`worktree_create`, `worktree_list`, `worktree_remove`) and `paddock worktree` CLI provide non-force `.worktrees/<slug>` lifecycle management:
@@ -209,7 +245,8 @@ paddock/
 ├── core/
 │   ├── agents/                       # Canonical specialist definitions compiled per platform
 │   ├── config/
-│   │   ├── models.py                 # Versioned multi-provider model config engine & CLI
+│   │   ├── models.py                 # Versioned multi-provider model & runner config engine & CLI
+│   │   ├── runner.py                 # External CLI runner execution wrapper & `dsh` adapter
 │   │   └── agents.py                 # Canonical agent parser, compiler, & apply helper
 │   ├── git/
 │   │   ├── worktree.py               # Git worktree isolation, exclude, & non-force cleanup
@@ -259,5 +296,5 @@ paddock/
 
 ## Environment Variables
 
-- `PADDOCK_HOME`: Override unified memory and model config root (default: `~/.paddock`).
+- `PADDOCK_HOME`: Override unified memory, model config, and runner log root (default: `~/.paddock`).
 - `PADDOCK_SOLO=1`: Disable enforcement hooks for solo sessions.

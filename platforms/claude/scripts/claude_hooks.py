@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -16,11 +18,18 @@ from typing import Any
 
 
 def _import_core_module(module_name: str, repo_subdir: Path):
-    """Import a Paddock core module from sibling `paddock_core/` or repo `core/`."""
+    """Import a Paddock core module from repo `core/` (in checkout) or sibling `paddock_core/`."""
     here = Path(__file__).resolve().parent
-    candidates = [here / "paddock_core"]
+    candidates: list[Path] = []
     if len(here.parents) >= 3:
-        candidates.append(here.parents[2] / repo_subdir)
+        repo_root = here.parents[2]
+        if (repo_root / "scripts" / "sync.py").is_file():
+            candidates.append(repo_root / repo_subdir)
+        candidates.append(here / "paddock_core")
+        if repo_root / repo_subdir not in candidates:
+            candidates.append(repo_root / repo_subdir)
+    else:
+        candidates.append(here / "paddock_core")
     for cand in candidates:
         if (cand / f"{module_name}.py").is_file():
             if str(cand) not in sys.path:
@@ -53,9 +62,21 @@ CLAUDE_EFFORTS = frozenset({"low", "medium", "high"})
 
 SPEC_REF_RE = re.compile(r"docs[/\\]specs[/\\]([A-Za-z0-9._-]+\.md)")
 PLAN_REF_RE = re.compile(r"docs[/\\]plans[/\\]([A-Za-z0-9._-]+\.md)")
+PATH_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.:/-])([A-Za-z0-9_.-]+(?:[/\\][A-Za-z0-9_.*-]+)+)")
 MODE_RE = re.compile(r"\bMode:\s*(quick|diagnose|git|lookup)\b", re.IGNORECASE)
 VERDICT_LINE_RE = re.compile(r"(?m)^\s*(PASS|FAIL:\s*(?:impl|plan|spec|env))\s*$")
 WORKTREE_MCP_TOOL_RE = re.compile(r"\Amcp__.*paddock-worktree__(worktree_create|worktree_list|worktree_remove)\Z")
+
+RUNNER_WORD_RE = re.compile(r'(?:^|[\s/\\"\'])runner\.py(?=$|[\s"\'])')
+PYTHON_EXE_RE = re.compile(r"\A(?:python(?:\d+(?:\.\d+)*)?|py)\Z")
+VALID_RUNNER_MODES = frozenset({"quick", "diagnose", "git", "lookup"})
+VALID_PLATFORMS = frozenset({"antigravity", "claude", "codex", "copilot", "pi"})
+SHELL_CHAIN_TOKENS = frozenset({";", "&&", "||", "&"})
+SHELL_WRAPPERS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "pwsh", "powershell", "cmd"})
+DRIVE_ONLY_RE = re.compile(r"\A(?:[A-Za-z]:[\\/]?|/+)\Z")
+ENV_ASSIGN_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=.*\Z")
+WIN_BACKSLASH_PATH_RE = re.compile(r"\A(?:[A-Za-z]:\\|\\\\|\.\\|\.\.\\)")
+PLAN_FILES_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?Files:(?:\*\*)?\s*(.+)$", re.MULTILINE)
 
 ORCHESTRATOR_RULES = (
     "PADDOCK ORCHESTRATOR RULES:\n"
@@ -197,13 +218,19 @@ def _resolve_dir_arg(raw_dir: Any, cwd: Path) -> Path | None:
     return _resolve_relative_candidate(p, cwd)
 
 
-def _resolve_doc_ref(cwd: Path, text: str, kind: str) -> Path | None:
+def _resolve_doc_ref(
+    cwd: Path,
+    text: str,
+    kind: str,
+    *,
+    priority_base: Path | None = None,
+) -> Path | None:
     pat = SPEC_REF_RE if kind == "specs" else PLAN_REF_RE
     m = pat.search(text)
     if not m:
         return None
     rel = Path("docs") / kind / m.group(1)
-    return _resolve_relative_candidate(rel, cwd)
+    return _resolve_relative_candidate(rel, cwd, priority_base)
 
 
 def _last_prompt_ts(session_id: str | None) -> float | None:
@@ -365,6 +392,38 @@ def _read_static_claude_agent_model(role: str) -> dict[str, str]:
     return fallback
 
 
+def _runner_script_path() -> Path:
+    here = Path(__file__).resolve().parent
+    paddock_core_runner = here / "paddock_core" / "runner.py"
+    if paddock_core_runner.is_file():
+        return paddock_core_runner
+    if len(here.parents) >= 3:
+        repo_runner = here.parents[2] / "core" / "config" / "runner.py"
+        if repo_runner.is_file():
+            return repo_runner
+    return paddock_core_runner
+
+
+def _runner_dispatch_hint(
+    role: str,
+    runner_name: str,
+    *,
+    cwd_hint: str = "<worktree>",
+    mode: str | None = None,
+    plan_ref: str | None = None,
+) -> str:
+    script_str = _runner_script_path().as_posix()
+    target_arg = f"--plan-path {plan_ref}" if plan_ref else f"--mode {mode or 'quick'}"
+    cmd = (
+        f'uv run --no-project --script "{script_str}" '
+        f"--platform claude --role {role} --runner {runner_name} "
+        f'--cwd {cwd_hint} {target_arg} --prompt "<task>" --json'
+    )
+    if "paddock_core/runner.py" not in script_str:
+        return f"{cmd} (plugin path: paddock_core/runner.py)"
+    return cmd
+
+
 def _compute_role_model_entry(
     role: str,
     cwd: Path,
@@ -376,6 +435,8 @@ def _compute_role_model_entry(
     entry: dict[str, Any] = {
         "model": fallback_def["model"],
         "effort": fallback_def["effort"],
+        "runner": "native",
+        "runner_config": None,
         "source": "default",
         "static_model": static_profile["model"],
         "static_effort": static_profile["effort"],
@@ -395,13 +456,18 @@ def _compute_role_model_entry(
     )
     eff_model = str(eff_res.get("model") or fallback_def["model"])
     eff_effort = str(eff_res.get("effort") or fallback_def["effort"])
+    eff_runner = str(eff_res.get("runner") or "native")
+    raw_runner_cfg = eff_res.get("runner_config") if eff_runner != "native" else None
+    eff_runner_cfg = copy.deepcopy(raw_runner_cfg) if isinstance(raw_runner_cfg, dict) else None
     eff_source = str(eff_res.get("source") or "default")
 
     entry["model"] = eff_model
     entry["effort"] = eff_effort
+    entry["runner"] = eff_runner
+    entry["runner_config"] = eff_runner_cfg
     entry["source"] = eff_source
 
-    if project_cfg:
+    if project_cfg and eff_runner == "native":
         glob_res = models.resolve_role(
             "claude",
             role,
@@ -412,9 +478,10 @@ def _compute_role_model_entry(
         )
         glob_model = str(glob_res.get("model") or fallback_def["model"])
         glob_effort = str(glob_res.get("effort") or fallback_def["effort"])
+        glob_runner = str(glob_res.get("runner") or "native")
 
         project_affected = eff_source.startswith("project-") or (
-            (eff_model, eff_effort) != (glob_model, glob_effort)
+            (eff_runner, eff_model, eff_effort) != (glob_runner, glob_model, glob_effort)
         )
         differs_from_static = (eff_model, eff_effort) != (
             static_profile["model"],
@@ -432,7 +499,7 @@ def _resolve_claude_model_state(
     cwd: Path,
     roles: tuple[str, ...] = CLAUDE_ROLES,
 ) -> dict[str, dict[str, Any]]:
-    """Resolve effective Claude models and project-vs-static mismatches, failing open to balanced."""
+    """Resolve effective Claude models, runners, and project-vs-static mismatches, failing open to balanced."""
     static_profiles = {role: _read_static_claude_agent_model(role) for role in roles}
     state: dict[str, dict[str, Any]] = {}
     for role in roles:
@@ -441,6 +508,8 @@ def _resolve_claude_model_state(
         state[role] = {
             "model": fallback_def["model"],
             "effort": fallback_def["effort"],
+            "runner": "native",
+            "runner_config": None,
             "source": "default",
             "static_model": static_profile["model"],
             "static_effort": static_profile["effort"],
@@ -466,13 +535,48 @@ def _resolve_claude_model_state(
 
 
 def _format_session_models_section(cwd: Path) -> str:
-    """Format Claude role `model/effort` summary and project-vs-static mismatch flags."""
+    """Format Claude role `model/effort`, external runner bindings, and project-vs-static mismatch flags."""
     resolved = _resolve_claude_model_state(cwd)
-    summary = ", ".join(
-        f"{role}={resolved[role]['model']}/{resolved[role]['effort']}"
-        for role in CLAUDE_ROLES
-    )
-    lines = ["### Paddock Claude Models", summary]
+    summary_parts: list[str] = []
+    external_roles: list[tuple[str, dict[str, Any]]] = []
+    for role in CLAUDE_ROLES:
+        info = resolved[role]
+        runner_name = str(info.get("runner") or "native")
+        effort = info.get("effort") or "medium"
+        if runner_name != "native":
+            summary_parts.append(f"{role}=runner:{runner_name} ({info['model']}/{effort})")
+            external_roles.append((role, info))
+        else:
+            summary_parts.append(f"{role}={info['model']}/{effort}")
+
+    lines = ["### Paddock Claude Models", ", ".join(summary_parts)]
+    if external_roles:
+        runner_script = _runner_script_path().as_posix()
+        lines.append("External CLI runner dispatch:")
+        lines.append(
+            f"- Dispatch bound role(s) via `uv run --no-project --script \"{runner_script}\" "
+            "--platform claude --role <role> --cwd <worktree> "
+            "[--plan-path <docs/plans/slug.md> | --mode <quick|diagnose|lookup>] "
+            "--prompt <task> --json` (plugin path: `paddock_core/runner.py`) instead of native `Agent`."
+        )
+        for role, info in external_roles:
+            cfg = info.get("runner_config") if isinstance(info.get("runner_config"), dict) else {}
+            on_error = str(cfg.get("on_error") or "block")
+            allow_git = bool(cfg.get("allow_git_mode", False))
+            git_note = (
+                "`Mode: git` allowed on external runner"
+                if allow_git
+                else "`Mode: git` routes to native `Agent` (`implementer`)"
+            )
+            lines.append(
+                f"  - {role}: runner={info['runner']} ({info['model']}/{info['effort']}), "
+                f"on_error={on_error}, allow_git_mode={'true' if allow_git else 'false'} ({git_note})"
+            )
+        lines.append(
+            "- Feed external runner `WORKER_SCHEMA` outputs (`changed_files`, `evidence`, `log_path`) "
+            "into native `verifier` for independent verification."
+        )
+
     mismatches = [
         (role, resolved[role])
         for role in CLAUDE_ROLES
@@ -492,7 +596,7 @@ def _format_session_models_section(cwd: Path) -> str:
 def _project_model_mismatch_note(cwd: Path, role: str) -> str | None:
     """Return non-blocking context note if project models.json differs from static frontmatter."""
     info = _resolve_claude_model_state(cwd, roles=(role,)).get(role)
-    if not info or not info.get("project_mismatch"):
+    if not info or info.get("runner", "native") != "native" or not info.get("project_mismatch"):
         return None
     eff_model = info["model"]
     eff_effort = info["effort"]
@@ -512,6 +616,509 @@ def _project_model_mismatch_note(cwd: Path, role: str) -> str | None:
         f"Pass `model: \"{eff_model}\"` when calling `Agent` if supported; note static profiles in "
         f"`agents/{role}.md` reflect global config (per-project `effort` overrides are not reflected in static frontmatter)."
     )
+
+
+RUNNER_VALUE_FLAGS = frozenset(
+    {
+        "--platform",
+        "--role",
+        "--cwd",
+        "--plan-path",
+        "--mode",
+        "--runner",
+        "--model",
+        "--effort",
+        "--prompt",
+        "--prompt-file",
+    }
+)
+RUNNER_BOOL_FLAGS = frozenset({"--json", "-h", "--help"})
+RUNNER_PATH_FLAGS = frozenset({"--cwd", "--plan-path", "--prompt-file"})
+UV_GLOBAL_VALUE_FLAGS = frozenset(
+    {"--directory", "-C", "--project", "--python", "-p", "--cache-dir", "--config-file", "--color"}
+)
+UV_RUN_VALUE_FLAGS = frozenset(
+    {
+        "--directory",
+        "-C",
+        "--project",
+        "--package",
+        "--python",
+        "-p",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--from",
+        "--index",
+        "--index-url",
+        "--extra-index-url",
+        "--find-links",
+        "--env-file",
+        "--group",
+        "--only-group",
+    }
+)
+
+
+def _token_basename(tok: str) -> str:
+    return tok.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _strip_matching_quotes(tok: str) -> str:
+    if len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
+        return tok[1:-1]
+    return tok
+
+
+def _looks_like_runner_invocation_raw(command: str) -> bool:
+    if not (
+        RUNNER_WORD_RE.search(command)
+        or "core.config.runner" in command
+        or "paddock_core.runner" in command
+    ):
+        return False
+    stripped = command.lstrip()
+    while stripped:
+        head_part = stripped.split(None, 1)[0]
+        if not head_part.startswith("-") and ENV_ASSIGN_RE.fullmatch(head_part):
+            stripped = stripped[len(head_part) :].lstrip()
+            continue
+        break
+    if not stripped:
+        return False
+    head = _strip_matching_quotes(stripped.split(None, 1)[0])
+    exe = _token_basename(head).lower().removesuffix(".exe")
+    return (
+        exe in ("runner.py", "uv", "env")
+        or exe in SHELL_WRAPPERS
+        or bool(PYTHON_EXE_RE.fullmatch(exe))
+    )
+
+
+def _skip_env_prefix(tokens: list[str]) -> int:
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if idx == 0 and _token_basename(tok).lower().removesuffix(".exe") == "env":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                if tokens[idx] in ("-u", "-C", "--chdir", "--unset", "-S", "--split-string"):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if not tok.startswith("-") and ENV_ASSIGN_RE.fullmatch(tok):
+            idx += 1
+            continue
+        break
+    return idx
+
+
+def _scan_python_tokens(tokens: list[str], start: int) -> tuple[str, Any] | None:
+    j = start
+    while j < len(tokens):
+        tok = tokens[j]
+        if tok in SHELL_CHAIN_TOKENS:
+            return None
+        if tok in ("-W", "-X", "--check-hash-based-pycs"):
+            j += 2
+            continue
+        if tok.startswith(("-W", "-X")):
+            j += 1
+            continue
+        if tok == "-m":
+            if j + 1 >= len(tokens):
+                return ("error", "Paddock runner-guard: malformed `python -m` invocation.")
+            mod = tokens[j + 1]
+            if mod in ("core.config.runner", "paddock_core.runner"):
+                return ("runner", j + 2)
+            return None
+        if tok.startswith("-m"):
+            if tok[2:] in ("core.config.runner", "paddock_core.runner"):
+                return ("runner", j + 1)
+            return None
+        if tok == "-c" or tok.startswith("-c") or tok == "-":
+            return None
+        if tok.startswith("-"):
+            j += 1
+            continue
+        if _token_basename(tok).lower() == "runner.py":
+            return ("runner", j + 1)
+        return None
+    return None
+
+
+def _locate_runner_invocation(tokens: list[str]) -> tuple[str, Any] | None:
+    if not tokens:
+        return None
+    idx = _skip_env_prefix(tokens)
+    if idx >= len(tokens):
+        return None
+    exe = _token_basename(tokens[idx]).lower().removesuffix(".exe")
+    if exe in SHELL_WRAPPERS:
+        if any(
+            RUNNER_WORD_RE.search(t) or "core.config.runner" in t or "paddock_core.runner" in t
+            for t in tokens
+        ):
+            return (
+                "error",
+                "Paddock runner-guard: invoke runner.py directly without wrapping in a nested shell.",
+            )
+        return None
+    if exe == "runner.py":
+        return ("runner", idx + 1)
+    if PYTHON_EXE_RE.fullmatch(exe):
+        return _scan_python_tokens(tokens, idx + 1)
+    if exe == "uv":
+        j = idx + 1
+        while j < len(tokens):
+            tok = tokens[j]
+            if tok in UV_GLOBAL_VALUE_FLAGS:
+                j += 2
+                continue
+            if any(tok.startswith(f + "=") for f in UV_GLOBAL_VALUE_FLAGS) or tok.startswith("-"):
+                j += 1
+                continue
+            if tok != "run":
+                return None
+            j += 1
+            break
+        else:
+            return None
+
+        while j < len(tokens):
+            tok = tokens[j]
+            if tok in SHELL_CHAIN_TOKENS:
+                return None
+            if tok == "--script":
+                if j + 1 >= len(tokens):
+                    return ("error", "Paddock runner-guard: malformed `uv run --script` invocation.")
+                if _token_basename(tokens[j + 1]).lower() == "runner.py":
+                    return ("runner", j + 2)
+                return None
+            if tok.startswith("--script="):
+                if _token_basename(tok.split("=", 1)[1]).lower() == "runner.py":
+                    return ("runner", j + 1)
+                return None
+            if tok in ("-m", "--module"):
+                if j + 1 < len(tokens) and tokens[j + 1] in ("core.config.runner", "paddock_core.runner"):
+                    return ("runner", j + 2)
+                return None
+            if tok.startswith("--module="):
+                if tok.split("=", 1)[1] in ("core.config.runner", "paddock_core.runner"):
+                    return ("runner", j + 1)
+                return None
+            if tok in UV_RUN_VALUE_FLAGS:
+                j += 2
+                continue
+            if any(tok.startswith(f + "=") for f in UV_RUN_VALUE_FLAGS) or tok.startswith("-"):
+                j += 1
+                continue
+            sub_exe = _token_basename(tok).lower().removesuffix(".exe")
+            if sub_exe == "runner.py":
+                return ("runner", j + 1)
+            if PYTHON_EXE_RE.fullmatch(sub_exe):
+                return _scan_python_tokens(tokens, j + 1)
+            return None
+    return None
+
+
+def _pick_path_token(posix_val: str, win_val: str | None) -> str:
+    if (
+        os.name == "nt"
+        and win_val is not None
+        and "\\" in win_val
+        and not Path(posix_val).exists()
+        and (Path(win_val).exists() or bool(WIN_BACKSLASH_PATH_RE.match(win_val)))
+    ):
+        return win_val
+    return posix_val
+
+
+def _parse_runner_bash_command(command: str) -> dict[str, Any] | None:
+    """Detect and parse `runner.py` invocations in Bash commands; fail closed on malformed args."""
+    if (
+        "runner.py" not in command
+        and "core.config.runner" not in command
+        and "paddock_core.runner" not in command
+    ):
+        return None
+
+    try:
+        posix_tokens = shlex.split(command, posix=True)
+    except ValueError as exc:
+        if _looks_like_runner_invocation_raw(command):
+            return {"error": f"Paddock runner-guard: malformed runner.py command arguments ({exc})."}
+        return None
+
+    win_tokens: list[str] | None = None
+    if os.name == "nt" and "\\" in command:
+        try:
+            win_tokens = [_strip_matching_quotes(t) for t in shlex.split(command, posix=False)]
+        except ValueError:
+            win_tokens = None
+
+    loc = _locate_runner_invocation(posix_tokens)
+    if loc is None and win_tokens is not None:
+        loc = _locate_runner_invocation(win_tokens)
+    if loc is None:
+        return None
+    if loc[0] == "error":
+        return {"error": loc[1]}
+
+    if any(tok in SHELL_CHAIN_TOKENS for tok in posix_tokens):
+        return {"error": "Paddock runner-guard: invoke runner.py directly without shell command chaining."}
+
+    args_start = int(loc[1])
+    aligned_win = win_tokens if (win_tokens is not None and len(win_tokens) == len(posix_tokens)) else None
+    seen: dict[str, str] = {}
+    i = args_start
+    while i < len(posix_tokens):
+        tok = posix_tokens[i]
+        if tok == "--":
+            if i + 1 < len(posix_tokens):
+                return {"error": "Paddock runner-guard: unexpected positional arguments for runner.py."}
+            break
+        if tok in RUNNER_BOOL_FLAGS:
+            i += 1
+            continue
+        if tok.startswith("--") and "=" in tok:
+            flag, raw_val = tok.split("=", 1)
+            win_val = aligned_win[i].split("=", 1)[1] if (aligned_win is not None and "=" in aligned_win[i]) else None
+            step = 1
+        elif tok in RUNNER_VALUE_FLAGS:
+            flag = tok
+            if i + 1 >= len(posix_tokens):
+                return {"error": f"Paddock runner-guard: missing value for `{flag}`."}
+            raw_val = posix_tokens[i + 1]
+            win_val = aligned_win[i + 1] if aligned_win is not None else None
+            if flag != "--prompt" and raw_val.startswith("--"):
+                return {"error": f"Paddock runner-guard: missing value for `{flag}` (got {raw_val!r})."}
+            step = 2
+        else:
+            return {"error": f"Paddock runner-guard: unrecognized or malformed runner.py argument {tok!r}."}
+
+        if flag not in RUNNER_VALUE_FLAGS:
+            return {"error": f"Paddock runner-guard: unrecognized or malformed runner.py argument {flag!r}."}
+        if flag != "--prompt" and not raw_val.strip():
+            return {"error": f"Paddock runner-guard: empty value for `{flag}`."}
+        if flag in seen:
+            return {"error": f"Paddock runner-guard: duplicate `{flag}` argument."}
+
+        seen[flag] = _pick_path_token(raw_val, win_val) if flag in RUNNER_PATH_FLAGS else raw_val
+        i += step
+
+    if "--prompt" in seen and "--prompt-file" in seen:
+        return {"error": "Paddock runner-guard: specify `--prompt` or `--prompt-file`, not both."}
+
+    raw_role = seen.get("--role", "implementer")
+    role = raw_role.strip().lower()
+    if role not in PADDOCK_ROLES:
+        return {"error": f"Paddock runner-guard: invalid `--role` {raw_role!r}."}
+
+    raw_platform = seen.get("--platform")
+    platform: str | None = None
+    if raw_platform is not None:
+        platform = raw_platform.strip().lower()
+        if platform not in VALID_PLATFORMS:
+            return {"error": f"Paddock runner-guard: invalid `--platform` {raw_platform!r}."}
+
+    raw_mode = seen.get("--mode")
+    mode: str | None = None
+    if raw_mode is not None:
+        cleaned_mode = raw_mode.strip()
+        if cleaned_mode.lower().startswith("mode:"):
+            cleaned_mode = cleaned_mode[5:].strip()
+        cleaned_mode = cleaned_mode.lower()
+        if cleaned_mode not in VALID_RUNNER_MODES:
+            return {
+                "error": (
+                    f"Paddock runner-guard: invalid `--mode` {raw_mode!r}; "
+                    "expected quick, diagnose, git, or lookup."
+                )
+            }
+        mode = cleaned_mode
+
+    return {
+        "role": role,
+        "platform": platform,
+        "cwd": seen.get("--cwd"),
+        "plan_path": seen.get("--plan-path"),
+        "mode": mode,
+        "runner": seen.get("--runner"),
+        "prompt": seen.get("--prompt"),
+        "prompt_file": seen.get("--prompt-file"),
+    }
+
+
+def _extract_path_candidates(text: str) -> list[str]:
+    paths: list[str] = []
+    for match in PATH_TOKEN_RE.finditer(text):
+        tok = match.group(1).replace("\\", "/").strip("`'\"),.;:")
+        if tok and "://" not in tok:
+            paths.append(tok)
+    for line_match in PLAN_FILES_LINE_RE.finditer(text):
+        for part in line_match.group(1).split(","):
+            cleaned = part.strip().strip("`'\"").replace("\\", "/")
+            if cleaned:
+                paths.append(cleaned)
+    return list(dict.fromkeys(paths))
+
+
+def _select_runner_traps(
+    target_cwd: Path,
+    prompt_text: str,
+    plan_file: Path | None,
+) -> list[dict[str, Any]]:
+    texts = [prompt_text]
+    if plan_file is not None and plan_file.is_file():
+        texts.append(plan_file.read_text(encoding="utf-8", errors="replace"))
+    paths = _extract_path_candidates("\n".join(t for t in texts if t))
+    if paths:
+        return list(memory.select(target_cwd, paths=paths, traps_only=True).get("entries", []))
+    all_traps = list(memory.select(target_cwd, traps_only=True).get("entries", []))
+    return [t for t in all_traps if not (t.get("metadata") or {}).get("paths")]
+
+
+def _handle_bash_runner(payload: dict[str, Any], cwd: Path, command: str) -> dict[str, Any]:
+    parsed = _parse_runner_bash_command(command)
+    if parsed is None:
+        return {}
+    if "error" in parsed:
+        return _deny(parsed["error"])
+
+    raw_cwd = parsed.get("cwd")
+    if raw_cwd is not None:
+        if DRIVE_ONLY_RE.fullmatch(raw_cwd.strip()):
+            return _deny(f"Paddock runner-guard: refusing bare root as `--cwd`: {raw_cwd!r}.")
+        raw_cwd_path = Path(raw_cwd).expanduser()
+        check_cwd_path = raw_cwd_path if raw_cwd_path.is_absolute() else (cwd / raw_cwd_path)
+        if _is_symlink_or_junction(raw_cwd_path) or _is_symlink_or_junction(check_cwd_path):
+            return _deny(f"Paddock runner-guard: refusing symlink or junction `--cwd`: {raw_cwd!r}.")
+        target_cwd = _resolve_dir_arg(raw_cwd, cwd)
+        if target_cwd is None or target_cwd == target_cwd.parent or len(target_cwd.parts) <= 1:
+            return _deny(f"Paddock runner-guard: invalid `--cwd`: {raw_cwd!r}.")
+        if not target_cwd.is_dir():
+            return _deny(f"Paddock runner-guard: `--cwd` directory does not exist: {target_cwd}")
+    else:
+        target_cwd = cwd
+
+    role = parsed["role"]
+    role_info = _resolve_claude_model_state(target_cwd, roles=(role,)).get(role, {})
+    bound_runner = str(role_info.get("runner") or "native")
+    if bound_runner == "native":
+        return _deny(
+            f"Paddock runner-guard: role `{role}` is configured as `native` (not an external runner); "
+            "use native `Agent` instead of `runner.py`."
+        )
+
+    explicit_runner = parsed.get("runner")
+    if explicit_runner is not None:
+        clean_explicit = explicit_runner.strip()
+        if clean_explicit == "native" or clean_explicit != bound_runner:
+            return _deny(
+                f"Paddock runner-guard: `--runner {clean_explicit}` does not match role `{role}` "
+                f"bound external runner `{bound_runner}`."
+            )
+
+    prompt_text = str(parsed.get("prompt") or "")
+    raw_prompt_file = parsed.get("prompt_file")
+    if raw_prompt_file is not None:
+        pf_raw = Path(raw_prompt_file).expanduser()
+        pf_check = pf_raw if pf_raw.is_absolute() else (target_cwd / pf_raw)
+        if _is_symlink_or_junction(pf_raw) or _is_symlink_or_junction(pf_check):
+            return _deny(f"Paddock runner-guard: refusing symlink or junction `--prompt-file`: {raw_prompt_file!r}.")
+        pf_resolved = (
+            pf_raw.resolve()
+            if pf_raw.is_absolute()
+            else _resolve_relative_candidate(pf_raw, target_cwd, cwd)
+        )
+        if pf_resolved.is_file():
+            try:
+                prompt_text = pf_resolved.read_text(encoding="utf-8", errors="replace")[:262144]
+            except OSError:
+                pass
+
+    runner_cfg = role_info.get("runner_config") if isinstance(role_info.get("runner_config"), dict) else {}
+    allow_git_mode = bool(runner_cfg.get("allow_git_mode", False))
+    mode = parsed.get("mode")
+    if mode == "git":
+        if not allow_git_mode:
+            return _deny(
+                f"Paddock Mode: git blocked for external runner `{bound_runner}` (`allow_git_mode=false`); "
+                "dispatch native `Agent` `implementer` with `Mode: git`."
+            )
+        if prompt_text:
+            git_err = _validate_git_mode(prompt_text)
+            if git_err:
+                return _deny(git_err)
+
+    branch = _git_branch(target_cwd, cwd)
+    if branch in ("main", "master") and mode not in ("diagnose", "lookup"):
+        return _deny(
+            "Paddock branch-guard: external runners cannot execute on 'main'/'master' unless "
+            "`--mode diagnose` or `--mode lookup` is passed; run inside a feature worktree via `--cwd .worktrees/<slug>`."
+        )
+
+    raw_plan_path = parsed.get("plan_path")
+    plan_file: Path | None = None
+    doc_search_text = f"{prompt_text}\n{command}"
+    if raw_plan_path is not None:
+        raw_plan_obj = Path(raw_plan_path).expanduser()
+        check_plan_obj = raw_plan_obj if raw_plan_obj.is_absolute() else (target_cwd / raw_plan_obj)
+        if _is_symlink_or_junction(raw_plan_obj) or _is_symlink_or_junction(check_plan_obj):
+            return _deny(f"Paddock runner-guard: refusing symlink or junction `--plan-path`: {raw_plan_path!r}.")
+        plan_file = (
+            raw_plan_obj.resolve()
+            if raw_plan_obj.is_absolute()
+            else _resolve_relative_candidate(raw_plan_obj, target_cwd, cwd)
+        )
+    else:
+        plan_file = _resolve_doc_ref(cwd, doc_search_text, "plans", priority_base=target_cwd)
+
+    prompt_ts = _last_prompt_ts(payload.get("session_id"))
+    if role == "builder":
+        if plan_file is None:
+            return _deny("Paddock plan-gate: builder requires an approved docs/plans/<file>.md via `--plan-path`.")
+        err = _validate_plan_gate(plan_file, prompt_ts)
+        if err:
+            return _deny(err)
+    elif role == "planner":
+        spec_file = _resolve_doc_ref(cwd, doc_search_text, "specs", priority_base=target_cwd)
+        if spec_file is not None:
+            if not spec_file.is_file():
+                return _deny(f"Paddock plan-gate: spec not found: {spec_file}")
+            err = _check_approval_gate(spec_file, prompt_ts, "Approval Gate 1")
+            if err:
+                return _deny(err)
+        elif plan_file is not None:
+            err = _validate_plan_gate(plan_file, prompt_ts)
+            if err:
+                return _deny(err)
+        else:
+            return _deny(
+                "Paddock plan-gate: planner requires an approved docs/specs/<file>.md (or existing plan)."
+            )
+    else:
+        if plan_file is not None:
+            err = _validate_plan_gate(plan_file, prompt_ts)
+            if err:
+                return _deny(err)
+        elif mode is None:
+            return _deny(
+                "Paddock plan-gate: runner.py requires `--plan-path docs/plans/<file>.md` (approved) "
+                "or `--mode quick|diagnose|lookup`."
+            )
+
+    traps = _select_runner_traps(target_cwd, prompt_text, plan_file)
+    if traps:
+        lines = ["Matched Paddock traps for runner task:"]
+        for entry in traps[:4]:
+            lines.append(
+                f"- [[{entry['name']}]]: {entry['description']}\n{entry.get('body', '').strip()[:500]}"
+            )
+        return _allow_with_context("\n".join(lines))
+    return {}
 
 
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
@@ -588,6 +1195,14 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 f"(delete_branch={delete_branch}). Non-force only."
             )
 
+    if tool_name == "Bash":
+        if is_subagent:
+            return {}
+        raw_command = tool_input.get("command")
+        if not isinstance(raw_command, str) or not raw_command.strip():
+            return {}
+        return _handle_bash_runner(payload, cwd, raw_command)
+
     if tool_name == "Agent":
         subagent_type = str(tool_input.get("subagent_type") or "")
         role = _normalize_role(subagent_type)
@@ -596,6 +1211,8 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
         prompt = str(tool_input.get("prompt") or "")
         prompt_ts = _last_prompt_ts(payload.get("session_id"))
+        mode_match: re.Match[str] | None = None
+        plan_file: Path | None = None
 
         if role == "planner":
             spec_file = _resolve_doc_ref(cwd, prompt, "specs")
@@ -631,6 +1248,37 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 git_err = _validate_git_mode(prompt)
                 if git_err:
                     return _deny(git_err)
+
+        role_info = _resolve_claude_model_state(cwd, roles=(role,)).get(role, {})
+        runner_name = str(role_info.get("runner") or "native")
+        if runner_name != "native":
+            runner_cfg = (
+                role_info.get("runner_config")
+                if isinstance(role_info.get("runner_config"), dict)
+                else {}
+            )
+            allow_git_mode = bool(runner_cfg.get("allow_git_mode", False))
+            on_error = str(runner_cfg.get("on_error") or "block")
+            is_git_mode = bool(mode_match and mode_match.group(1).lower() == "git")
+            if is_git_mode and not allow_git_mode:
+                return {}
+
+            mode_arg = mode_match.group(1).lower() if mode_match else None
+            plan_ref_match = PLAN_REF_RE.search(prompt)
+            plan_ref = f"docs/plans/{plan_ref_match.group(1)}" if plan_ref_match else None
+            hint = _runner_dispatch_hint(role, runner_name, mode=mode_arg, plan_ref=plan_ref)
+            if on_error == "fallback_native":
+                return _allow_with_context(
+                    f"Paddock external-runner notice: role `{role}` is bound to `{runner_name}` "
+                    f"({role_info.get('model')}/{role_info.get('effort')}, on_error=fallback_native). "
+                    f"Prefer `{hint}` unless falling back after an external runner failure; "
+                    f"native `Agent` uses fallback profile `{role_info.get('static_model')}/{role_info.get('static_effort')}`."
+                )
+            return _deny(
+                f"Paddock external-runner: role `{role}` is bound to external runner `{runner_name}` "
+                f"({role_info.get('model')}/{role_info.get('effort')}, on_error={on_error}); "
+                f"native `Agent` is blocked to avoid spending Anthropic quota. Dispatch via `{hint}`."
+            )
 
         context_parts: list[str] = []
         mismatch_note = _project_model_mismatch_note(cwd, role)

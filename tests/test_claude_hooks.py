@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from core.config import models
 from core.memory import memory
 
@@ -761,6 +763,310 @@ def test_worktree_mcp_pre_tool_use_routing_gates_and_ask(tmp_path: Path) -> None
                 "cwd": str(repo),
                 "tool_name": "mcp__plugin_paddock_paddock-mem__mem_write",
                 "tool_input": {"cwd": str(repo)},
+            },
+            paddock_home,
+            plugin_data,
+        )
+        == {}
+    )
+
+
+def test_claude_hooks_json_includes_bash_matcher() -> None:
+    hooks_cfg = json.loads(
+        (REPO_ROOT / "platforms" / "claude" / "hooks" / "hooks.json").read_text(encoding="utf-8")
+    )
+    pre_entries = hooks_cfg["hooks"]["PreToolUse"]
+    matched = [entry for entry in pre_entries if entry.get("matcher") == "Bash"]
+    assert len(matched) == 1
+    hook = matched[0]["hooks"][0]
+    assert "claude_hooks.py" in hook["command"]
+    assert "pre-tool-use" in hook["command"]
+    assert "claude_hooks.py" in hook["commandWindows"]
+    assert "pre-tool-use" in hook["commandWindows"]
+    assert hook["timeout"] == 15
+
+
+def test_session_start_external_runner_summary_and_directive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paddock_home = tmp_path / "paddock"
+    plugin_data = tmp_path / "plugin-data"
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    monkeypatch.setenv("PADDOCK_HOME", str(paddock_home))
+
+    models.runner_add(
+        "svisor-dsh",
+        adapter="dsh",
+        api_key_env="SVISOR_API_KEY",
+        on_error="block",
+        allow_git_mode=False,
+        scope="global",
+        cwd=repo,
+        home=paddock_home,
+    )
+    models.runner_add(
+        "fb-dsh",
+        adapter="dsh",
+        api_key_env="SVISOR_API_KEY",
+        on_error="fallback_native",
+        allow_git_mode=True,
+        scope="global",
+        cwd=repo,
+        home=paddock_home,
+    )
+    models.set_override(
+        "claude",
+        "implementer",
+        runner="svisor-dsh",
+        model="allard-flash",
+        effort="medium",
+        scope="project",
+        cwd=repo,
+        home=paddock_home,
+    )
+    models.set_override(
+        "claude",
+        "ui",
+        runner="fb-dsh",
+        model="openai/gpt-4o",
+        effort="high",
+        scope="project",
+        cwd=repo,
+        home=paddock_home,
+    )
+
+    ss = _run_hook("session-start", {"cwd": str(repo)}, paddock_home, plugin_data)
+    ctx = ss["hookSpecificOutput"]["additionalContext"]
+    assert "### Paddock Claude Models" in ctx
+    assert "implementer=runner:svisor-dsh (allard-flash/medium)" in ctx
+    assert "ui=runner:fb-dsh (openai/gpt-4o/high)" in ctx
+    assert "generalist=haiku/medium" in ctx
+    assert "External CLI runner dispatch:" in ctx
+    assert "paddock_core/runner.py" in ctx
+    assert "on_error=block, allow_git_mode=false" in ctx
+    assert "on_error=fallback_native, allow_git_mode=true" in ctx
+    assert "native `verifier`" in ctx
+    assert "Project overrides differing from installed static frontmatter:" not in ctx
+
+
+def test_pre_tool_use_bash_runner_gates_traps_and_agent_policies(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paddock_home = tmp_path / "paddock"
+    plugin_data = tmp_path / "plugin-data"
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    wt = repo / ".worktrees" / "wt-cl"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-b", "feat/wt-cl", str(wt)],
+        check=True,
+        capture_output=True,
+    )
+    monkeypatch.setenv("PADDOCK_HOME", str(paddock_home))
+
+    memory.write_entry(
+        repo,
+        "project",
+        "src-runner-trap",
+        "Watch src/app.py changes",
+        {
+            "type": "project",
+            "trap": True,
+            "paths": ["src/**"],
+            "status": "active",
+            "verified": "human",
+            "verified_on": "2026-11-30",
+            "stale_after": "2027-05-30",
+        },
+        "**Symptom:** Drift.\n**Cause:** Bad check.\n**Do instead:** Validate inputs.\n",
+    )
+
+    plans_dir = repo / "docs" / "plans"
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    approved_plan = plans_dir / "approved.md"
+    unapproved_plan = plans_dir / "unapproved.md"
+    approved_plan.write_text("### Task 1\n- Agent: implementer\n- Files: src/app.py\n", encoding="utf-8")
+    unapproved_plan.write_text("### Task 1\n- Agent: implementer\n- Files: src/app.py\n", encoding="utf-8")
+
+    _run_hook("user-prompt-submit", {"session_id": "s-run", "cwd": str(repo)}, paddock_home, plugin_data)
+    past = time.time() - 120.0
+    future = time.time() + 120.0
+    os.utime(approved_plan, (past, past))
+    os.utime(unapproved_plan, (future, future))
+
+    models.runner_add(
+        "svisor-dsh",
+        adapter="dsh",
+        api_key_env="SVISOR_API_KEY",
+        on_error="block",
+        allow_git_mode=False,
+        scope="global",
+        cwd=repo,
+        home=paddock_home,
+    )
+    models.runner_add(
+        "fb-dsh",
+        adapter="dsh",
+        api_key_env="SVISOR_API_KEY",
+        on_error="fallback_native",
+        allow_git_mode=False,
+        scope="global",
+        cwd=repo,
+        home=paddock_home,
+    )
+    models.set_override(
+        "claude",
+        "implementer",
+        runner="svisor-dsh",
+        model="allard-flash",
+        effort="medium",
+        scope="project",
+        cwd=repo,
+        home=paddock_home,
+    )
+    models.set_override(
+        "claude",
+        "ui",
+        runner="fb-dsh",
+        model="openai/gpt-4o",
+        effort="high",
+        scope="project",
+        cwd=repo,
+        home=paddock_home,
+    )
+
+    def _run_bash(cmd: str, *, hook_cwd: Path = repo, agent_id: str | None = None) -> dict:
+        payload: dict = {
+            "session_id": "s-run",
+            "cwd": str(hook_cwd),
+            "tool_name": "Bash",
+            "tool_input": {"command": cmd},
+        }
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
+        return _run_hook("pre-tool-use", payload, paddock_home, plugin_data)
+
+    # Normal Bash commands and subagent Bash pass through untouched
+    assert _run_bash("python -m pytest -q") == {}
+    assert _run_bash("git status --short") == {}
+    assert (
+        _run_bash(
+            f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --cwd "{repo}" --mode quick --prompt "sub"',
+            agent_id="sub-1",
+        )
+        == {}
+    )
+
+    # Chained runner invocation fails closed
+    deny_chain = _run_bash(
+        f'python core/config/runner.py --role implementer --cwd "{wt}" --mode quick --prompt "hi" && echo ok'
+    )
+    assert deny_chain["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # Allow inside feature worktree with approved plan + trap additionalContext
+    allow_wt_trap = _run_bash(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --platform claude --role implementer --cwd "{wt}" --plan-path docs/plans/approved.md --prompt "Edit src/app.py" --json'
+    )
+    out_trap = allow_wt_trap["hookSpecificOutput"]
+    assert out_trap["permissionDecision"] == "allow"
+    assert "src-runner-trap" in out_trap["additionalContext"]
+
+    # Allow inside feature worktree without matching trap -> {}
+    assert (
+        _run_bash(
+            'uv run --no-project --script scripts/paddock_core/runner.py --platform claude --role implementer --cwd .worktrees/wt-cl --mode quick --prompt "Update README.md" --json'
+        )
+        == {}
+    )
+
+    # Denials on main (quick), unapproved plan, native role, and Mode: git
+    deny_main = _run_bash(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --platform claude --role implementer --cwd "{repo}" --mode quick --prompt "Edit src/app.py"'
+    )
+    assert deny_main["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "branch-guard" in deny_main["hookSpecificOutput"]["permissionDecisionReason"]
+
+    # Mode: diagnose allowed on main (with trap additionalContext)
+    allow_main_diag = _run_bash(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --platform claude --role implementer --cwd "{repo}" --mode diagnose --prompt "Diagnose src/app.py"'
+    )
+    assert allow_main_diag["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert "src-runner-trap" in allow_main_diag["hookSpecificOutput"]["additionalContext"]
+
+    deny_unapproved = _run_bash(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --platform claude --role implementer --cwd "{wt}" --plan-path docs/plans/unapproved.md --prompt "Run"'
+    )
+    assert deny_unapproved["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "Approval Gate 2" in deny_unapproved["hookSpecificOutput"]["permissionDecisionReason"]
+
+    deny_native = _run_bash(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --platform claude --role generalist --cwd "{wt}" --mode lookup --prompt "Find foo"'
+    )
+    assert deny_native["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "native" in deny_native["hookSpecificOutput"]["permissionDecisionReason"]
+
+    deny_git_bash = _run_bash(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --platform claude --role implementer --cwd "{wt}" --mode git --prompt "Commit changes"'
+    )
+    assert deny_git_bash["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "Mode: git blocked" in deny_git_bash["hookSpecificOutput"]["permissionDecisionReason"]
+
+    # PreToolUse Agent: denied under on_error="block", allowed on Mode: git and on fallback_native
+    for blocked_prompt in ("Mode: quick fix src/app.py", "Run docs/plans/approved.md"):
+        deny_agent = _run_hook(
+            "pre-tool-use",
+            {
+                "session_id": "s-run",
+                "cwd": str(repo),
+                "tool_name": "Agent",
+                "tool_input": {"subagent_type": "paddock:implementer", "prompt": blocked_prompt},
+            },
+            paddock_home,
+            plugin_data,
+        )
+        assert deny_agent["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "runner.py" in deny_agent["hookSpecificOutput"]["permissionDecisionReason"]
+
+    assert (
+        _run_hook(
+            "pre-tool-use",
+            {
+                "session_id": "s-run",
+                "cwd": str(repo),
+                "tool_name": "Agent",
+                "tool_input": {"subagent_type": "paddock:implementer", "prompt": "Mode: git commit changes"},
+            },
+            paddock_home,
+            plugin_data,
+        )
+        == {}
+    )
+
+    allow_fb_agent = _run_hook(
+        "pre-tool-use",
+        {
+            "session_id": "s-run",
+            "cwd": str(repo),
+            "tool_name": "Agent",
+            "tool_input": {"subagent_type": "paddock:ui", "prompt": "Mode: quick style screen"},
+        },
+        paddock_home,
+        plugin_data,
+    )
+    fb_out = allow_fb_agent["hookSpecificOutput"]
+    assert fb_out["permissionDecision"] == "allow"
+    assert "on_error=fallback_native" in fb_out["additionalContext"]
+    assert "runner.py" in fb_out["additionalContext"]
+
+    assert (
+        _run_hook(
+            "pre-tool-use",
+            {
+                "session_id": "s-run",
+                "cwd": str(repo),
+                "tool_name": "Agent",
+                "tool_input": {"subagent_type": "paddock:ui", "prompt": "Mode: git commit ui"},
             },
             paddock_home,
             plugin_data,

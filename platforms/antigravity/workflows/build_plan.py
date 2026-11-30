@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.util
+import inspect
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Any, Callable
 
 WORKER_SCHEMA = {
@@ -61,6 +64,9 @@ ROLE_MAP: dict[str, str] = {
 
 TASK_HEADING_RE = re.compile(r"(?m)^#{2,3}\s+(Task\s+\S+.*)$")
 FIELD_RE = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?(Agent|Files|Scope|Acceptance):(?:\*\*)?\s*(.*)$")
+MODE_RE = re.compile(r"\bMode:\s*(quick|diagnose|git|lookup)\b", re.IGNORECASE)
+BARE_ALIASES = frozenset({"inherit", "flash_lite", "flash", "pro"})
+ANTIGRAVITY_ROLES: tuple[str, ...] = ("generalist", "implementer", "ui", "planner", "verifier")
 
 
 def normalize_agent_name(raw_agent: str) -> str:
@@ -120,12 +126,31 @@ def _candidate_paddock_files(
     candidates: list[Path] = []
     plugin_root = args_dict.get("plugin_root")
     if isinstance(plugin_root, str) and plugin_root.strip():
-        candidates.append(Path(plugin_root) / "scripts" / "paddock_core" / core_filename)
+        pr = Path(plugin_root.strip())
+        if len(pr.parents) >= 2 and (pr.parents[1] / "scripts" / "sync.py").is_file():
+            candidates.append(pr.parents[1] / repo_rel / core_filename)
+        candidates.append(pr / "scripts" / "paddock_core" / core_filename)
     candidates.append(Path(cwd) / repo_rel / core_filename)
     candidates.append(
         Path.home() / ".gemini" / "config" / "plugins" / "paddock" / "scripts" / "paddock_core" / core_filename
     )
     return candidates
+
+
+def _load_paddock_module(module_name: str, candidates: list[Path]):
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location(module_name, cand)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+        except Exception:
+            continue
+    return None
 
 
 def load_traps_for_task(cwd: str, files: list[str], args_dict: dict[str, Any]) -> list[dict[str, Any]]:
@@ -136,6 +161,7 @@ def load_traps_for_task(cwd: str, files: list[str], args_dict: dict[str, Any]) -
                 spec = importlib.util.spec_from_file_location("paddock_workflow_memory", cand)
                 if spec and spec.loader:
                     mod = importlib.util.module_from_spec(spec)
+                    sys.modules["paddock_workflow_memory"] = mod
                     spec.loader.exec_module(mod)
                     sel = mod.select(cwd, paths=files, traps_only=True)
                     return list(sel.get("entries", []))
@@ -144,9 +170,7 @@ def load_traps_for_task(cwd: str, files: list[str], args_dict: dict[str, Any]) -
     return []
 
 
-def load_models_for_workflow(cwd: str, args_dict: dict[str, Any]) -> dict[str, str]:
-    """Load `models.py` and resolve Antigravity `subagent_alias` per role, failing open to DEFAULT_MODELS."""
-    models = dict(DEFAULT_MODELS)
+def _resolve_antigravity_platform(cwd: str, args_dict: dict[str, Any]) -> tuple[Any, dict[str, Any]] | None:
     for cand in _candidate_paddock_files(cwd, args_dict, Path("core") / "config", "models.py"):
         if not cand.is_file():
             continue
@@ -154,25 +178,146 @@ def load_models_for_workflow(cwd: str, args_dict: dict[str, Any]) -> dict[str, s
             spec = importlib.util.spec_from_file_location("paddock_workflow_models", cand)
             if spec and spec.loader:
                 mod = importlib.util.module_from_spec(spec)
+                sys.modules["paddock_workflow_models"] = mod
                 spec.loader.exec_module(mod)
                 resolved = mod.resolve_platform("antigravity", cwd)
                 if isinstance(resolved, dict):
-                    for role in ("generalist", "implementer", "ui", "planner", "verifier"):
-                        entry = resolved.get(role)
-                        if not isinstance(entry, dict):
-                            continue
-                        alias = entry.get("subagent_alias")
-                        if not isinstance(alias, str) or not alias:
-                            alias = mod.antigravity_subagent_alias(
-                                entry.get("model"),
-                                tier=entry.get("tier"),
-                            )
-                        if isinstance(alias, str) and alias:
-                            models[f"paddock-{role}"] = alias
-                    return models
+                    return mod, resolved
         except Exception:
             continue
+    return None
+
+
+def load_models_for_workflow(cwd: str, args_dict: dict[str, Any]) -> dict[str, str]:
+    """Load `models.py` and resolve Antigravity `subagent_alias` per role, failing open to DEFAULT_MODELS."""
+    models = dict(DEFAULT_MODELS)
+    loaded = _resolve_antigravity_platform(cwd, args_dict)
+    if loaded is None:
+        return models
+    mod, resolved = loaded
+    for role in ANTIGRAVITY_ROLES:
+        entry = resolved.get(role)
+        if not isinstance(entry, dict):
+            continue
+        alias = entry.get("subagent_alias")
+        if not isinstance(alias, str) or not alias:
+            alias = mod.antigravity_subagent_alias(
+                entry.get("model"),
+                tier=entry.get("tier"),
+            )
+        if isinstance(alias, str) and alias:
+            models[f"paddock-{role}"] = alias
     return models
+
+
+def load_runners_for_workflow(cwd: str, args_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Load `models.py` and return external runner bindings per Antigravity role, failing open to `{}`."""
+    runners: dict[str, dict[str, Any]] = {}
+    loaded = _resolve_antigravity_platform(cwd, args_dict)
+    if loaded is None:
+        return runners
+    _, resolved = loaded
+    for role in ANTIGRAVITY_ROLES:
+        entry = resolved.get(role)
+        if not isinstance(entry, dict):
+            continue
+        runner_name = entry.get("runner")
+        if isinstance(runner_name, str) and runner_name.strip() and runner_name.strip() != "native":
+            raw_cfg = entry.get("runner_config")
+            runners[f"paddock-{role}"] = {
+                "role": role,
+                "runner": runner_name.strip(),
+                "model": entry.get("model"),
+                "effort": entry.get("effort"),
+                "runner_config": copy.deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else None,
+            }
+    return runners
+
+
+def default_runner_fn(
+    *,
+    platform: str = "antigravity",
+    role: str = "implementer",
+    cwd: str = ".",
+    prompt: str = "",
+    plan_path: Path | str | None = None,
+    mode: str | None = None,
+    runner: str | None = None,
+    runner_config: dict[str, Any] | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    args_dict: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Default external runner executor loading `models.py` and `runner.py` via `_candidate_paddock_files`."""
+    wf_args = args_dict if isinstance(args_dict, dict) else {}
+    models_mod = _load_paddock_module(
+        "paddock_workflow_models",
+        _candidate_paddock_files(cwd, wf_args, Path("core") / "config", "models.py"),
+    )
+
+    eff_runner = runner
+    eff_cfg = runner_config if isinstance(runner_config, dict) and runner_config else None
+    eff_model = model
+    eff_effort = effort
+    if models_mod is not None and (eff_runner is None or eff_cfg is None or eff_model is None):
+        try:
+            role_entry = models_mod.resolve_role(platform, role, cwd)
+            if isinstance(role_entry, dict):
+                if eff_runner is None and isinstance(role_entry.get("runner"), str):
+                    eff_runner = role_entry["runner"]
+                if eff_cfg is None and isinstance(role_entry.get("runner_config"), dict):
+                    eff_cfg = role_entry["runner_config"]
+                if eff_model is None:
+                    eff_model = role_entry.get("model")
+                if eff_effort is None:
+                    eff_effort = role_entry.get("effort")
+        except Exception:
+            pass
+
+    on_error = str(eff_cfg.get("on_error") or "block") if isinstance(eff_cfg, dict) else "block"
+    runner_mod = _load_paddock_module(
+        "paddock_workflow_runner",
+        _candidate_paddock_files(cwd, wf_args, Path("core") / "config", "runner.py"),
+    )
+    if runner_mod is None or not hasattr(runner_mod, "execute_task"):
+        if on_error == "fallback_native":
+            return {
+                "status": "FALLBACK_NATIVE",
+                "handoff": "native",
+                "summary": "runner.py unavailable; handing off to native agent.",
+                "evidence": ["runner.py not found via _candidate_paddock_files"],
+                "unverified": ["Awaiting native subagent."],
+                "changed_files": [],
+            }
+        return {
+            "status": "BLOCKED: env",
+            "summary": "Unable to locate or load Paddock runner.py.",
+            "evidence": [],
+            "unverified": ["External CLI was not executed."],
+            "changed_files": [],
+        }
+
+    try:
+        return runner_mod.execute_task(
+            platform=platform,
+            role=role,
+            cwd=cwd,
+            prompt=prompt,
+            plan_path=plan_path,
+            mode=mode,
+            runner=eff_runner,
+            runner_config=eff_cfg,
+            model=eff_model,
+            effort=eff_effort,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {
+            "status": "BLOCKED: env",
+            "summary": str(exc),
+            "evidence": [],
+            "unverified": ["External CLI execution failed before launch."],
+            "changed_files": [],
+        }
 
 
 def _resolve_build_models(
@@ -194,6 +339,50 @@ def _resolve_build_models(
             key_str = str(raw_key).strip()
             models[ROLE_MAP.get(key_str.lower(), key_str)] = str(raw_val).strip()
     return models
+
+
+def _args_bare_alias_override(args_dict: dict[str, Any], agent_name: str) -> str | None:
+    raw_models = args_dict.get("models")
+    if not isinstance(raw_models, dict):
+        return None
+    override: str | None = None
+    for raw_key, raw_val in raw_models.items():
+        if raw_val is None or not str(raw_val).strip():
+            continue
+        key_str = str(raw_key).strip()
+        if ROLE_MAP.get(key_str.lower(), key_str) == agent_name:
+            val_str = str(raw_val).strip()
+            override = val_str if val_str in BARE_ALIASES else None
+    return override
+
+
+def _extract_task_mode(task: dict[str, Any], args_dict: dict[str, Any]) -> str | None:
+    task_text = f"{task.get('title', '')}\n{task.get('raw_block', '')}"
+    m = MODE_RE.search(task_text)
+    if m:
+        return m.group(1).lower()
+    raw_mode = args_dict.get("mode")
+    if isinstance(raw_mode, str) and raw_mode.strip():
+        cleaned = raw_mode.strip()
+        if cleaned.lower().startswith("mode:"):
+            cleaned = cleaned[5:].strip()
+        cleaned = cleaned.lower()
+        if cleaned in ("quick", "diagnose", "git", "lookup"):
+            return cleaned
+    return None
+
+
+async def _invoke_runner_fn(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+    try:
+        sig = inspect.signature(fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        call_kwargs = kwargs if has_varkw else {k: v for k, v in kwargs.items() if k in sig.parameters}
+    except (TypeError, ValueError):
+        call_kwargs = kwargs
+    res = fn(**call_kwargs)
+    if inspect.isawaitable(res):
+        res = await res
+    return res
 
 
 def _format_traps_text(traps: list[dict[str, Any]]) -> str:
@@ -229,12 +418,15 @@ def _verifier_prompt(
     dispute_note: str | None = None,
 ) -> str:
     disp = f"\n\nWorker DISPUTE evidence:\n{dispute_note}" if dispute_note else ""
+    changed_line = ""
+    if "changed_files" in worker_res and worker_res.get("changed_files") is not None:
+        changed_line = f"\nWorker changed_files: {json.dumps(worker_res.get('changed_files', []))}"
     return (
         f"Verify {task['title']} inside workspace `{cwd}` (read-only; never edit files).\n"
         f"Files: {', '.join(task['files'])}\n"
         f"Acceptance: {task['acceptance']}\n\n"
         f"Worker reported ({worker_res.get('status')}): {worker_res.get('summary')}\n"
-        f"Worker evidence: {json.dumps(worker_res.get('evidence', []))}{disp}\n\n"
+        f"Worker evidence: {json.dumps(worker_res.get('evidence', []))}{changed_line}{disp}\n\n"
         "Independently verify files and acceptance checks, then emit verdict via `finish`."
     )
 
@@ -244,6 +436,25 @@ def _planner_prompt(plan_path: Path, task: dict[str, Any], reason: str) -> str:
         f"Revise ONLY `{task['title']}` in plan `{plan_path}` due to: {reason}\n"
         "Preserve all unaffected tasks verbatim and report via `finish`."
     )
+
+
+def _resolve_build_runners(
+    cwd: str,
+    args_dict: dict[str, Any],
+    runner_loader: Callable[[str, dict[str, Any]], dict[str, dict[str, Any]]],
+) -> dict[str, dict[str, Any]]:
+    runners: dict[str, dict[str, Any]] = {}
+    loaded = runner_loader(cwd, args_dict)
+    if isinstance(loaded, dict):
+        for raw_key, spec in loaded.items():
+            if not isinstance(spec, dict):
+                continue
+            key_str = str(raw_key).strip()
+            norm_key = ROLE_MAP.get(key_str.lower(), key_str)
+            runner_name = spec.get("runner")
+            if isinstance(runner_name, str) and runner_name.strip() and runner_name.strip() != "native":
+                runners[norm_key] = dict(spec)
+    return runners
 
 
 async def run_build_loop(
@@ -256,9 +467,13 @@ async def run_build_loop(
     log_fn: Callable[..., Any] | None = None,
     trap_loader: Callable[[str, list[str], dict[str, Any]], list[dict[str, Any]]] = load_traps_for_task,
     model_loader: Callable[[str, dict[str, Any]], dict[str, str]] = load_models_for_workflow,
+    runner_loader: Callable[[str, dict[str, Any]], dict[str, dict[str, Any]]] = load_runners_for_workflow,
+    runner_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Execute an approved plan with deterministic routing, retry caps, and DISPUTE limits."""
     models = _resolve_build_models(cwd, args_dict, model_loader)
+    runners = _resolve_build_runners(cwd, args_dict, runner_loader)
+    active_runner_fn = runner_fn if runner_fn is not None else default_runner_fn
     workspace_mode = str(args_dict.get("workspace") or "inherit")
 
     plan_text = plan_path.read_text(encoding="utf-8")
@@ -304,14 +519,61 @@ async def run_build_loop(
 
         while True:
             traps = trap_loader(cwd, task["files"], args_dict)
-            worker_res = await agent_fn(
-                prompt=_worker_prompt(task, cwd, _format_traps_text(traps), feedback),
-                schema=WORKER_SCHEMA,
-                role=task["title"],
-                type_name=task["agent"],
-                workspace=workspace_mode,
-                model=models.get(task["agent"], DEFAULT_MODELS.get(task["agent"], "pro")),
+            worker_prompt = _worker_prompt(task, cwd, _format_traps_text(traps), feedback)
+            runner_spec = runners.get(task["agent"])
+            bare_override = _args_bare_alias_override(args_dict, task["agent"])
+            task_mode = _extract_task_mode(task, args_dict)
+            runner_cfg = (
+                runner_spec.get("runner_config")
+                if isinstance(runner_spec, dict) and isinstance(runner_spec.get("runner_config"), dict)
+                else {}
             )
+            allow_git_mode = bool(runner_cfg.get("allow_git_mode", False))
+            use_external_runner = (
+                isinstance(runner_spec, dict)
+                and runner_spec.get("runner") not in (None, "", "native")
+                and bare_override is None
+                and not (task_mode == "git" and not allow_git_mode)
+            )
+
+            worker_res: dict[str, Any] | None = None
+            if use_external_runner:
+                assert runner_spec is not None
+                runner_kwargs: dict[str, Any] = {
+                    "platform": "antigravity",
+                    "role": runner_spec.get("role") or task["agent"].removeprefix("paddock-"),
+                    "cwd": cwd,
+                    "prompt": worker_prompt,
+                    "plan_path": plan_path,
+                    "mode": task_mode,
+                    "runner": runner_spec.get("runner"),
+                    "runner_config": runner_spec.get("runner_config"),
+                    "model": runner_spec.get("model"),
+                    "effort": runner_spec.get("effort"),
+                    "args_dict": args_dict,
+                }
+                raw_runner_res = await _invoke_runner_fn(active_runner_fn, runner_kwargs)
+                if isinstance(raw_runner_res, dict):
+                    if raw_runner_res.get("status") != "FALLBACK_NATIVE":
+                        worker_res = raw_runner_res
+                else:
+                    worker_res = {
+                        "status": "BLOCKED: env",
+                        "summary": "External runner returned invalid non-mapping result.",
+                        "evidence": [],
+                        "unverified": ["External runner output was not a valid WORKER_SCHEMA dict."],
+                        "changed_files": [],
+                    }
+
+            if worker_res is None:
+                worker_res = await agent_fn(
+                    prompt=worker_prompt,
+                    schema=WORKER_SCHEMA,
+                    role=task["title"],
+                    type_name=task["agent"],
+                    workspace=workspace_mode,
+                    model=models.get(task["agent"], DEFAULT_MODELS.get(task["agent"], "pro")),
+                )
             w_status = worker_res.get("status", "")
 
             if w_status == "BLOCKED: spec":
@@ -477,6 +739,7 @@ async def _run_from_workflow_globals(ns: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("build_plan.py requires Args.plan_path")
     p = Path(str(raw_plan))
     plan_path = p if p.is_absolute() else (Path(cwd) / p)
+    runner_override = ns.get("runner") if callable(ns.get("runner")) else None
     return await run_build_loop(
         plan_path=plan_path.resolve(),
         cwd=cwd,
@@ -484,6 +747,7 @@ async def _run_from_workflow_globals(ns: dict[str, Any]) -> dict[str, Any]:
         agent_fn=ns["agent"],
         phase_fn=ns.get("phase"),
         log_fn=ns.get("log"),
+        runner_fn=runner_override,
     )
 
 
