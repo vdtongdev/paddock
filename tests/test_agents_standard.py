@@ -470,3 +470,117 @@ def test_apply_refuses_tracked_repo_traversal_and_symlinks(
     _patch_symlink_paths(monkeypatch, {canon_copy / "implementer.md"})
     with pytest.raises(ValueError, match="symlink"):
         agents.load_canonical_agents(canon_copy)
+
+
+def test_render_platform_claude_v2_runner_annotations_and_native_byte_parity(
+    tmp_path: Path,
+) -> None:
+    # 1. schema_version=2 with only native bindings matches schema_version=1 byte-for-byte
+    native_v1 = agents.render_platform(REPO_ROOT, "claude", models.default_config())
+    v2_all_native = {
+        "schema_version": 2,
+        "preset": "balanced",
+        "runners": {"svisor-dsh": {"adapter": "dsh", "api_key_env": "SVISOR_API_KEY"}},
+        "overrides": {"claude": {"implementer": {"runner": "native"}}},
+    }
+    assert agents.render_platform(REPO_ROOT, "claude", v2_all_native) == native_v1
+
+    # 2. Binding roles to external runners annotates bound roles + builder.md while keeping
+    # valid Claude frontmatter `model:` and byte-for-byte identical native roles.
+    v2_cfg = {
+        "schema_version": 2,
+        "preset": "quality",
+        "runners": {
+            "svisor-dsh": {
+                "adapter": "dsh",
+                "api_key_env": "SVISOR_API_KEY",
+                "on_error": "block",
+                "allow_git_mode": False,
+            },
+            "fast-dsh": {
+                "adapter": "dsh",
+                "on_error": "fallback_native",
+                "allow_git_mode": True,
+            },
+        },
+        "overrides": {
+            "claude": {
+                "implementer": {
+                    "runner": "svisor-dsh",
+                    "model": "openai/Allard-Flash",
+                    "effort": "high",
+                },
+                "ui": {
+                    "runner": "fast-dsh",
+                    "model": "allard-ui",
+                    "effort": "low",
+                },
+                "verifier": {"runner": "native"},
+            }
+        },
+    }
+
+    baseline_quality = agents.render_platform(
+        REPO_ROOT, "claude", {"schema_version": 1, "preset": "quality"}
+    )
+    rendered_v2 = agents.render_platform(REPO_ROOT, "claude", v2_cfg)
+
+    for native_file in ("generalist.md", "planner.md", "verifier.md"):
+        assert rendered_v2[native_file] == baseline_quality[native_file]
+
+    impl_fm, impl_body = _split_frontmatter(rendered_v2["implementer.md"])
+    impl_fm_lines = impl_fm.splitlines()
+    assert "model: opus" in impl_fm_lines
+    assert "effort: medium" in impl_fm_lines
+    assert "openai/Allard-Flash" not in impl_fm
+    assert (
+        "<!-- paddock:external-runner role=implementer runner=svisor-dsh "
+        "model=openai/Allard-Flash effort=high on_error=block allow_git_mode=false -->"
+    ) in impl_body
+    assert "External CLI Runner (`implementer`):" in impl_body
+    assert (
+        "paddock_core/runner.py` (`--platform claude --role implementer "
+        "--runner svisor-dsh --model openai/Allard-Flash --effort high`)"
+    ) in impl_body
+    assert "route `Mode: git` to native `Agent`" in impl_body
+
+    ui_fm, ui_body = _split_frontmatter(rendered_v2["ui.md"])
+    ui_fm_lines = ui_fm.splitlines()
+    assert "model: sonnet" in ui_fm_lines
+    assert "effort: high" in ui_fm_lines
+    assert (
+        "<!-- paddock:external-runner role=ui runner=fast-dsh "
+        "model=allard-ui effort=low on_error=fallback_native allow_git_mode=true -->"
+    ) in ui_body
+    assert "`allow_git_mode` is `true`" in ui_body
+
+    bld_fm, bld_body = _split_frontmatter(rendered_v2["builder.md"])
+    bld_fm_lines = bld_fm.splitlines()
+    assert "model: sonnet" in bld_fm_lines
+    assert "effort: medium" in bld_fm_lines
+    assert "tools: Agent, Read, Grep, Glob" in bld_fm_lines
+    assert "disallowedTools: Edit, Write, Bash" in bld_fm_lines
+    assert "External CLI Runner Routing (`builder`):" in bld_body
+    assert "<!-- paddock:external-runner role=implementer runner=svisor-dsh" in bld_body
+    assert "<!-- paddock:external-runner role=ui runner=fast-dsh" in bld_body
+    assert "paddock_core/runner.py" in bld_body
+
+    # Antigravity compilation ignores Claude external runner bindings cleanly
+    assert agents.render_platform(
+        REPO_ROOT, "antigravity", v2_cfg
+    ) == agents.render_platform(REPO_ROOT, "antigravity", {"schema_version": 1, "preset": "quality"})
+
+    # 3. apply_models_to_targets writes annotated profiles for global schema_version=2 config
+    fake_home = tmp_path / "home"
+    paddock_home = fake_home / ".paddock"
+    _, claude_dir = _setup_fake_installs(fake_home)
+    paddock_home.mkdir(parents=True, exist_ok=True)
+    (paddock_home / "models.json").write_text(json.dumps(v2_cfg), encoding="utf-8")
+
+    apply_res = agents.apply_models_to_targets(
+        platform="claude", cwd=tmp_path, home=fake_home, paddock_home=paddock_home
+    )
+    assert len(apply_res["written"]) == 6
+    assert (claude_dir / "implementer.md").read_text(encoding="utf-8") == rendered_v2["implementer.md"]
+    assert (claude_dir / "builder.md").read_text(encoding="utf-8") == rendered_v2["builder.md"]
+    assert (claude_dir / "verifier.md").read_text(encoding="utf-8") == baseline_quality["verifier.md"]

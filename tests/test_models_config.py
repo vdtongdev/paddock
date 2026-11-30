@@ -27,10 +27,13 @@ def _run_cli(
     paddock_home: Path,
     *,
     cwd: Path | None = None,
+    extra_env: dict[str, str] | None = None,
     expect_ok: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PADDOCK_HOME"] = str(paddock_home)
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         [sys.executable, str(cli_path), *args],
         cwd=str(cwd or REPO_ROOT),
@@ -73,17 +76,36 @@ def test_schema_version_validation_and_defaults() -> None:
     cfg = models.default_config()
     assert cfg["schema_version"] == 1
     assert cfg["preset"] == "balanced"
+    assert "runners" not in cfg
     assert models.validate_config(cfg) == cfg
+
+    v2_min = {"schema_version": 2}
+    assert models.validate_config(v2_min) == v2_min
+    v2_with_runners = {
+        "schema_version": 2,
+        "runners": {"svisor-dsh": {"adapter": "dsh"}},
+        "overrides": {"claude": {"implementer": {"runner": "svisor-dsh", "model": "allard-flash"}}},
+    }
+    validated_v2 = models.validate_config(v2_with_runners)
+    assert validated_v2["schema_version"] == 2
+    assert validated_v2["runners"]["svisor-dsh"]["adapter"] == "dsh"
+    assert validated_v2["overrides"]["claude"]["implementer"] == {
+        "runner": "svisor-dsh",
+        "model": "allard-flash",
+    }
 
     for bad_cfg in (
         [],
         "not-a-dict",
         {},
         {"schema_version": 0},
-        {"schema_version": 2},
+        {"schema_version": 3},
+        {"schema_version": 99},
         {"schema_version": "1"},
         {"schema_version": True},
         {"schema_version": 1, "unknown_key": 1},
+        {"schema_version": 1, "runners": {}},
+        {"schema_version": 1, "runners": {"svisor-dsh": {"adapter": "dsh"}}},
         {"schema_version": 1, "tiers": []},
         {"schema_version": 1, "roles": []},
         {"schema_version": 1, "overrides": []},
@@ -92,6 +114,16 @@ def test_schema_version_validation_and_defaults() -> None:
         {"schema_version": 1, "tiers": {"claude": {"fast": {"effort": "medium"}}}},
         {"schema_version": 1, "overrides": {"claude": {"implementer": {}}}},
         {"schema_version": 1, "overrides": {"claude": {"implementer": {"extra": "x"}}}},
+        {"schema_version": 1, "overrides": {"claude": {"implementer": {"runner": "native"}}}},
+        {
+            "schema_version": 1,
+            "overrides": {
+                "claude": {"implementer": {"runner": "svisor-dsh", "model": "allard-flash"}}
+            },
+        },
+        {"schema_version": 2, "runners": []},
+        {"schema_version": 2, "overrides": {"claude": {"implementer": {"model": None}}}},
+        {"schema_version": 2, "overrides": {"claude": {"implementer": {"effort": None}}}},
     ):
         with pytest.raises(ValueError):
             models.validate_config(bad_cfg)
@@ -478,18 +510,21 @@ def test_partial_project_merge_and_worktree_shared_slug(
         "model": "haiku",
         "effort": "low",
         "tier": "fast",
+        "runner": "native",
         "source": "project-tier",
     }
     assert from_wt["platforms"]["claude"]["implementer"] == {
         "model": "opus",
         "effort": "medium",
         "tier": "flagship",
+        "runner": "native",
         "source": "global-tier",
     }
     assert from_wt["platforms"]["claude"]["verifier"] == {
         "model": "sonnet",
         "effort": "low",
         "tier": None,
+        "runner": "native",
         "source": "global-override",
     }
 
@@ -692,6 +727,7 @@ def test_cli_subcommands_parity_across_scripts_and_synced_copies(
         "model": "opus",
         "effort": "high",
         "tier": None,
+        "runner": "native",
         "source": "project-override",
     }
 
@@ -708,6 +744,7 @@ def test_cli_subcommands_parity_across_scripts_and_synced_copies(
         "model": "haiku",
         "effort": "high",
         "tier": "fast",
+        "runner": "native",
         "source": "global-tier",
     }
 
@@ -779,3 +816,538 @@ def test_atomic_writes_and_corrupt_or_mismatched_json_fail_open(
     proc = _run_cli(MODEL_CLIS[0], ["show", "--cwd", str(tmp_path), "--json"], paddock_home)
     assert "ignoring invalid project config" in proc.stderr
     assert json.loads(proc.stdout)["platforms"]["claude"]["implementer"]["model"] == "opus"
+
+
+def _create_mock_dsh_binary(directory: Path, *, exit_code: int = 0) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    py_script = directory / "mock_dsh.py"
+    py_script.write_text(
+        "import sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('usage: dsh [--profile NAME] [--model MODEL] [--effort EFFORT]')\n"
+        "    sys.exit(0)\n"
+        "print('OK')\n"
+        f"sys.exit({exit_code})\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        shim = directory / "mock-dsh.cmd"
+        shim.write_text(
+            f'@echo off\r\n"{sys.executable}" "%~dp0mock_dsh.py" %*\r\n',
+            encoding="utf-8",
+        )
+        return shim
+    shim = directory / "mock-dsh"
+    shim.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{py_script}" "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    return shim
+
+
+def test_v2_runner_validation_and_rejections(tmp_path: Path) -> None:
+    # Minimal runner config fills safe defaults
+    cfg_min = models.validate_config(
+        {
+            "schema_version": 2,
+            "runners": {"svisor-dsh": {"adapter": "dsh"}},
+        }
+    )
+    assert cfg_min["runners"]["svisor-dsh"] == {
+        "adapter": "dsh",
+        "binary": "dsh",
+        "profile": "headless",
+        "extra_env_passthrough": [],
+        "timeout_seconds": 600,
+        "on_error": "block",
+        "allow_git_mode": False,
+    }
+
+    # Full valid runner config + extra_env deduplication + timeout clamping
+    abs_bin = str((tmp_path / "My Tools" / "dsh.cmd").resolve())
+    cfg_full = models.validate_config(
+        {
+            "schema_version": 2,
+            "runners": {
+                "local.dsh_1": {
+                    "adapter": "dsh",
+                    "binary": abs_bin,
+                    "profile": "headless-fast",
+                    "api_key_env": "SVISOR_API_KEY",
+                    "extra_env_passthrough": ["BASE_URL", "_ORG_ID", "BASE_URL"],
+                    "timeout_seconds": 5,
+                    "on_error": "fallback_native",
+                    "allow_git_mode": True,
+                },
+                "max-timeout": {
+                    "adapter": "dsh",
+                    "timeout_seconds": 99999,
+                },
+            },
+        }
+    )
+    assert cfg_full["runners"]["local.dsh_1"] == {
+        "adapter": "dsh",
+        "binary": abs_bin,
+        "profile": "headless-fast",
+        "api_key_env": "SVISOR_API_KEY",
+        "extra_env_passthrough": ["BASE_URL", "_ORG_ID"],
+        "timeout_seconds": 30,
+        "on_error": "fallback_native",
+        "allow_git_mode": True,
+    }
+    assert cfg_full["runners"]["max-timeout"]["timeout_seconds"] == 3600
+
+    # Boundary timeouts inside [30, 3600]
+    for raw_t, expected_t in ((-5, 30), (29, 30), (30, 30), (600, 600), (3600, 3600), (3601, 3600)):
+        res = models.validate_config(
+            {"schema_version": 2, "runners": {"d1": {"adapter": "dsh", "timeout_seconds": raw_t}}}
+        )
+        assert res["runners"]["d1"]["timeout_seconds"] == expected_t
+
+    # Reject non-int timeouts (including bool)
+    for bad_timeout in (True, False, "600", 60.5, None):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            models.validate_config(
+                {"schema_version": 2, "runners": {"d1": {"adapter": "dsh", "timeout_seconds": bad_timeout}}}
+            )
+
+    # Reject invalid runner names including 'native'
+    for bad_name in ("native", "x", "UpperCase", "-leading", "../bad", "bad name"):
+        with pytest.raises(ValueError):
+            models.validate_runner_name(bad_name)
+        with pytest.raises(ValueError):
+            models.validate_config({"schema_version": 2, "runners": {bad_name: {"adapter": "dsh"}}})
+
+    # Reject unsupported v1 adapters and reserved post-v1 fields (provider, argv_template)
+    for bad_adapter in ("pi", "codex", "opencode", "custom", "", None, 123):
+        with pytest.raises(ValueError, match="Unsupported adapter"):
+            models.validate_config(
+                {"schema_version": 2, "runners": {"r1": {"adapter": bad_adapter}}}
+            )
+    for reserved_key in ("provider", "argv_template", "extra_field"):
+        with pytest.raises(ValueError, match="Unknown or unsupported"):
+            models.validate_config(
+                {"schema_version": 2, "runners": {"r1": {"adapter": "dsh", reserved_key: "x"}}}
+            )
+
+    # Reject invalid on_error, allow_git_mode, and extra_env_passthrough types
+    with pytest.raises(ValueError, match="on_error"):
+        models.validate_config(
+            {"schema_version": 2, "runners": {"r1": {"adapter": "dsh", "on_error": "retry"}}}
+        )
+    with pytest.raises(ValueError, match="allow_git_mode"):
+        models.validate_config(
+            {"schema_version": 2, "runners": {"r1": {"adapter": "dsh", "allow_git_mode": "true"}}}
+        )
+    with pytest.raises(ValueError, match="extra_env_passthrough"):
+        models.validate_config(
+            {"schema_version": 2, "runners": {"r1": {"adapter": "dsh", "extra_env_passthrough": "FOO"}}}
+        )
+
+    # Reject raw API keys / malformed env var names in api_key_env and extra_env_passthrough
+    for bad_env in (
+        "sk-proj-secret12345",
+        "sk-ant-12345678",
+        "Bearer my-token-123",
+        "SVISOR_API_KEY=secret",
+        "svisor-api-key",
+        "lowercase_var",
+        "1STARTS_DIGIT",
+        "",
+        "VAR WITH SPACE",
+    ):
+        with pytest.raises(ValueError, match="Invalid env var name"):
+            models.validate_config(
+                {"schema_version": 2, "runners": {"r1": {"adapter": "dsh", "api_key_env": bad_env}}}
+            )
+        with pytest.raises(ValueError, match="Invalid env var name"):
+            models.validate_config(
+                {
+                    "schema_version": 2,
+                    "runners": {"r1": {"adapter": "dsh", "extra_env_passthrough": [bad_env]}},
+                }
+            )
+
+    # Reject unsafe characters, traversal, and relative paths in binary
+    bad_binaries = [
+        "",
+        " dsh ",
+        "-flag",
+        "./dsh",
+        "bin/dsh",
+        r"bin\dsh",
+        "../dsh",
+        "dsh;whoami",
+        "dsh|cat",
+        "dsh$VAR",
+        "dsh with space",
+        "dsh\nevil",
+        str((tmp_path / "dsh;evil").resolve()),
+        str((tmp_path / "dsh$x").resolve()),
+        str((tmp_path / 'dsh"quote').resolve()),
+        str(tmp_path.resolve() / "sub" / ".." / "dsh"),
+    ]
+    for bad_bin in bad_binaries:
+        with pytest.raises(ValueError):
+            models.validate_runner_binary(bad_bin)
+        with pytest.raises(ValueError):
+            models.validate_config(
+                {"schema_version": 2, "runners": {"r1": {"adapter": "dsh", "binary": bad_bin}}}
+            )
+
+    # Reject unsafe characters and traversal in profile
+    for bad_profile in ("", "-headless", "../escape", "prof;cmd", "prof space", "prof\nline", 'prof"q'):
+        with pytest.raises(ValueError):
+            models.validate_runner_profile(bad_profile)
+        with pytest.raises(ValueError):
+            models.validate_config(
+                {"schema_version": 2, "runners": {"r1": {"adapter": "dsh", "profile": bad_profile}}}
+            )
+
+    # External model IDs allow `/` and mixed case, while rejecting unsafe chars and traversal
+    for ok_model in ("allard-flash", "openai/gpt-4o", "anthropic/Claude-3.7-Sonnet", "a"):
+        assert models.validate_external_model_id(ok_model, "high") == (ok_model, "high")
+        cfg_ok = models.validate_config(
+            {
+                "schema_version": 2,
+                "runners": {"r1": {"adapter": "dsh"}},
+                "overrides": {
+                    "claude": {"implementer": {"runner": "r1", "model": ok_model, "effort": "medium"}}
+                },
+            }
+        )
+        assert cfg_ok["overrides"]["claude"]["implementer"]["model"] == ok_model
+
+    for bad_model in (
+        "",
+        "-leading",
+        "../escape",
+        "openai/../escape",
+        "a/b/c",
+        "/leading",
+        "trailing/",
+        "model;cmd",
+        "model$var",
+        "model space",
+        "model\nevil",
+        'model"quote',
+        "a" * 130,
+    ):
+        with pytest.raises(ValueError):
+            models.validate_external_model_id(bad_model)
+        with pytest.raises(ValueError):
+            models.validate_config(
+                {
+                    "schema_version": 2,
+                    "runners": {"r1": {"adapter": "dsh"}},
+                    "overrides": {"claude": {"implementer": {"runner": "r1", "model": bad_model}}},
+                }
+            )
+
+
+def test_v2_runner_bindings_project_merge_opt_out_and_remove(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paddock_home = tmp_path / "paddock"
+    monkeypatch.setenv("PADDOCK_HOME", str(paddock_home))
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    # Register global runner (writes schema_version=2)
+    add_res = models.runner_add(
+        "svisor-dsh",
+        adapter="dsh",
+        api_key_env="SVISOR_API_KEY",
+        extra_env_passthrough=["SVISOR_BASE_URL"],
+        timeout_seconds=120,
+        scope="global",
+        cwd=repo,
+    )
+    assert add_res["action"] == "runner-add"
+    global_data = json.loads(models.config_path("global", repo).read_text(encoding="utf-8"))
+    assert global_data["schema_version"] == 2
+
+    # Unbound roles stay native
+    native_impl = models.resolve_role("claude", "implementer", repo)
+    assert native_impl["runner"] == "native"
+    assert "runner_config" not in native_impl
+
+    # Project override binds to global runner with external model ID containing '/'
+    models.set_override(
+        "claude",
+        "implementer",
+        runner="svisor-dsh",
+        model="openai/Allard-Flash",
+        effort="high",
+        scope="project",
+        cwd=repo,
+    )
+    bound_impl = models.resolve_role("claude", "implementer", repo)
+    assert bound_impl == {
+        "model": "openai/Allard-Flash",
+        "effort": "high",
+        "tier": None,
+        "runner": "svisor-dsh",
+        "source": "project-override",
+        "runner_config": {
+            "adapter": "dsh",
+            "binary": "dsh",
+            "profile": "headless",
+            "api_key_env": "SVISOR_API_KEY",
+            "extra_env_passthrough": ["SVISOR_BASE_URL"],
+            "timeout_seconds": 120,
+            "on_error": "block",
+            "allow_git_mode": False,
+        },
+    }
+
+    # Call-time model override on external runner uses external model validation
+    call_ext = models.resolve_role(
+        "claude", "implementer", repo, call_time_model="gateway/Claude-Sonnet", call_time_effort="low"
+    )
+    assert call_ext["model"] == "gateway/Claude-Sonnet"
+    assert call_ext["effort"] == "low"
+    assert call_ext["runner"] == "svisor-dsh"
+    assert call_ext["source"] == "call-time"
+
+    # Global runner cannot be removed while project override references it (without --force)
+    with pytest.raises(ValueError, match="project:claude.implementer"):
+        models.runner_remove("svisor-dsh", scope="global", cwd=repo)
+    assert "svisor-dsh" in models.resolve_runners(repo)
+
+    # Project runner shadows global runner by name; once shadowed, global runner can be removed cleanly
+    models.runner_add(
+        "svisor-dsh",
+        adapter="dsh",
+        profile="project-prof",
+        on_error="fallback_native",
+        scope="project",
+        cwd=repo,
+    )
+    listed = models.runner_list(repo)
+    assert listed["sources"]["svisor-dsh"] == "project"
+    assert listed["runners"]["svisor-dsh"]["profile"] == "project-prof"
+
+    removed_shadowed = models.runner_remove("svisor-dsh", scope="global", cwd=repo)
+    assert removed_shadowed["forced"] is False
+
+    # Project runner referenced by project override cannot be removed without --force
+    with pytest.raises(ValueError, match="project:claude.implementer"):
+        models.runner_remove("svisor-dsh", scope="project", cwd=repo)
+    forced = models.runner_remove("svisor-dsh", force=True, scope="project", cwd=repo)
+    assert forced["forced"] is True
+    assert forced["dangling_references"] == ["project:claude.implementer"]
+
+    # Re-add global runner and bind global override, then verify project {"runner": "native"} opt-out
+    models.runner_add("svisor-dsh", adapter="dsh", api_key_env="SVISOR_API_KEY", scope="global", cwd=repo)
+    models.set_override(
+        "claude",
+        "implementer",
+        runner="svisor-dsh",
+        model="allard-flash",
+        effort="high",
+        scope="global",
+        cwd=repo,
+    )
+    models.set_override("claude", "implementer", runner="native", scope="project", cwd=repo)
+    opted_out = models.resolve_role("claude", "implementer", repo)
+    assert opted_out == {
+        "model": "sonnet",
+        "effort": "medium",
+        "tier": "workhorse",
+        "runner": "native",
+        "source": "project-override",
+    }
+
+    # Global override still prevents global runner removal unless forced
+    with pytest.raises(ValueError, match="global:claude.implementer"):
+        models.runner_remove("svisor-dsh", scope="global", cwd=repo)
+    forced_global = models.runner_remove("svisor-dsh", force=True, scope="global", cwd=repo)
+    assert forced_global["forced"] is True
+    assert forced_global["dangling_references"] == ["global:claude.implementer"]
+
+    # Reject binding an unknown runner or combining --clear with --runner
+    with pytest.raises(ValueError, match="Unknown runner"):
+        models.set_override("claude", "ui", runner="missing-runner", scope="project", cwd=repo)
+    with pytest.raises(ValueError, match="Cannot combine --clear"):
+        models.set_override("claude", "ui", runner="native", clear=True, scope="project", cwd=repo)
+
+
+@pytest.mark.parametrize("cli_path", MODEL_CLIS, ids=lambda p: p.relative_to(REPO_ROOT).as_posix())
+def test_cli_v2_runner_subcommands_parity(tmp_path: Path, cli_path: Path) -> None:
+    paddock_home = tmp_path / "paddock"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    mock_bin = _create_mock_dsh_binary(tmp_path / "bin")
+
+    # runner-list starts empty at schema_version 1
+    empty_list = json.loads(
+        _run_cli(cli_path, ["runner-list", "--cwd", str(repo), "--json"], paddock_home).stdout
+    )
+    assert empty_list["schema_version"] == 1
+    assert empty_list["runners"] == {}
+
+    # runner-add with clamping (--timeout 15 -> 30), extra env, fallback_native, allow_git_mode
+    added = json.loads(
+        _run_cli(
+            cli_path,
+            [
+                "runner-add",
+                "svisor-dsh",
+                "--adapter",
+                "dsh",
+                "--binary",
+                str(mock_bin),
+                "--profile",
+                "headless",
+                "--api-key-env",
+                "TEST_DSH_KEY",
+                "--extra-env",
+                "TEST_EXTRA_ENV",
+                "--timeout",
+                "15",
+                "--on-error",
+                "fallback_native",
+                "--allow-git-mode",
+                "--scope",
+                "global",
+                "--cwd",
+                str(repo),
+                "--json",
+            ],
+            paddock_home,
+        ).stdout
+    )
+    assert added["action"] == "runner-add"
+    assert added["runner"]["timeout_seconds"] == 30
+    assert added["runner"]["on_error"] == "fallback_native"
+    assert added["runner"]["allow_git_mode"] is True
+    assert added["runner"]["api_key_env"] == "TEST_DSH_KEY"
+    assert added["runner"]["extra_env_passthrough"] == ["TEST_EXTRA_ENV"]
+
+    # runner-list JSON and text output
+    listed_json = json.loads(
+        _run_cli(cli_path, ["runner-list", "--cwd", str(repo), "--json"], paddock_home).stdout
+    )
+    assert listed_json["schema_version"] == 2
+    assert listed_json["sources"] == {"svisor-dsh": "global"}
+    assert "svisor-dsh" in listed_json["runners"]
+
+    listed_text = _run_cli(cli_path, ["runner-list", "--cwd", str(repo)], paddock_home).stdout
+    assert "svisor-dsh" in listed_text
+    assert "fallback_native" in listed_text
+
+    # set-override --runner binds project role to global runner
+    _run_cli(
+        cli_path,
+        [
+            "set-override",
+            "claude",
+            "implementer",
+            "--runner",
+            "svisor-dsh",
+            "--model",
+            "org/Allard-Flash",
+            "--effort",
+            "high",
+            "--scope",
+            "project",
+            "--cwd",
+            str(repo),
+            "--json",
+        ],
+        paddock_home,
+    )
+
+    show_json = json.loads(
+        _run_cli(
+            cli_path, ["show", "--cwd", str(repo), "--platform", "claude", "--json"], paddock_home
+        ).stdout
+    )
+    assert show_json["schema_version"] == 2
+    assert "svisor-dsh" in show_json["runners"]
+    assert show_json["platforms"]["claude"]["implementer"]["runner"] == "svisor-dsh"
+    assert show_json["platforms"]["claude"]["implementer"]["model"] == "org/Allard-Flash"
+    assert show_json["platforms"]["claude"]["implementer"]["effort"] == "high"
+    assert show_json["platforms"]["claude"]["implementer"]["runner_config"]["adapter"] == "dsh"
+    assert show_json["platforms"]["claude"]["verifier"]["runner"] == "native"
+
+    # show human-readable output prints runner column for native and bound roles
+    show_text = _run_cli(
+        cli_path, ["show", "--cwd", str(repo), "--platform", "claude"], paddock_home
+    ).stdout
+    assert "runner" in show_text
+    assert "svisor-dsh" in show_text
+    assert "native" in show_text
+
+    # runner-test fails (exit 1) when required env vars are missing, succeeds (exit 0) when set
+    test_fail = _run_cli(
+        cli_path,
+        ["runner-test", "svisor-dsh", "--cwd", str(repo), "--json"],
+        paddock_home,
+        expect_ok=False,
+    )
+    assert "BLOCKED: env" in test_fail.stdout
+
+    secret_env = {"TEST_DSH_KEY": "sk-secret-value-1234", "TEST_EXTRA_ENV": "extra-secret-5678"}
+    test_ok_json = json.loads(
+        _run_cli(
+            cli_path,
+            ["runner-test", "svisor-dsh", "--cwd", str(repo), "--json"],
+            paddock_home,
+            extra_env=secret_env,
+        ).stdout
+    )
+    assert test_ok_json["ok"] is True
+    assert test_ok_json["status"] == "OK"
+    assert "sk-secret-value-1234" not in json.dumps(test_ok_json)
+    assert "extra-secret-5678" not in json.dumps(test_ok_json)
+
+    test_ok_text = _run_cli(
+        cli_path,
+        ["runner-test", "svisor-dsh", "--cwd", str(repo)],
+        paddock_home,
+        extra_env=secret_env,
+    ).stdout
+    assert "OK" in test_ok_text
+
+    # runner-remove refuses dangling project reference without --force, succeeds with --force
+    rem_refused = _run_cli(
+        cli_path,
+        ["runner-remove", "svisor-dsh", "--scope", "global", "--cwd", str(repo)],
+        paddock_home,
+        expect_ok=False,
+    )
+    assert "still referenced" in rem_refused.stderr
+
+    rem_forced = json.loads(
+        _run_cli(
+            cli_path,
+            ["runner-remove", "svisor-dsh", "--force", "--scope", "global", "--cwd", str(repo), "--json"],
+            paddock_home,
+        ).stdout
+    )
+    assert rem_forced["forced"] is True
+    assert rem_forced["dangling_references"] == ["project:claude.implementer"]
+
+    # Invalid runner CLI arguments exit non-zero
+    _run_cli(
+        cli_path,
+        ["runner-add", "bad-env", "--api-key-env", "sk-raw-token", "--cwd", str(repo)],
+        paddock_home,
+        expect_ok=False,
+    )
+    _run_cli(
+        cli_path,
+        ["runner-add", "bad-adap", "--adapter", "pi", "--cwd", str(repo)],
+        paddock_home,
+        expect_ok=False,
+    )
+    _run_cli(
+        cli_path,
+        ["set-override", "claude", "ui", "--runner", "missing", "--cwd", str(repo)],
+        paddock_home,
+        expect_ok=False,
+    )

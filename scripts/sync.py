@@ -24,7 +24,7 @@ if str(REPO_ROOT) not in sys.path:
 from core.config import agents, models  # noqa: E402
 
 CORE_MEMORY_FILES = ("memory.py", "mcp_server.py")
-CORE_CONFIG_FILES = ("models.py", "agents.py")
+CORE_CONFIG_FILES = ("models.py", "agents.py", "runner.py")
 CORE_GIT_FILES = ("worktree.py", "worktree_mcp_server.py")
 
 

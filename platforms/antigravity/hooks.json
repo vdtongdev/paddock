@@ -37,6 +37,16 @@
             "timeout": 15
           }
         ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --no-project --script scripts/agy_hooks.py PreToolUse",
+            "timeout": 15
+          }
+        ]
       }
     ],
     "Stop": [

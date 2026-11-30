@@ -1265,3 +1265,304 @@ def test_run_workflow_worktree_plan_resolution_priority_and_fallback(tmp_path: P
         )
         == {"decision": "allow"}
     )
+
+
+def test_agy_hooks_json_includes_run_command_matcher() -> None:
+    hooks_cfg = json.loads(
+        (REPO_ROOT / "platforms" / "antigravity" / "hooks.json").read_text(encoding="utf-8")
+    )
+    pre_entries = hooks_cfg["paddock"]["PreToolUse"]
+    matched = [entry for entry in pre_entries if entry.get("matcher") == "run_command"]
+    assert len(matched) == 1
+    hook = matched[0]["hooks"][0]
+    assert "agy_hooks.py PreToolUse" in hook["command"]
+    assert hook["timeout"] == 15
+
+
+def test_session_start_external_runner_reporting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paddock_home = tmp_path / "paddock"
+    monkeypatch.setenv("PADDOCK_HOME", str(paddock_home))
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    models.runner_add(
+        "svisor-dsh",
+        adapter="dsh",
+        api_key_env="SVISOR_API_KEY",
+        scope="global",
+        cwd=repo,
+        home=paddock_home,
+    )
+    models.set_override(
+        "antigravity",
+        "ui",
+        runner="svisor-dsh",
+        model="openai/gpt-4o",
+        scope="global",
+        cwd=repo,
+        home=paddock_home,
+    )
+    models.set_override(
+        "antigravity",
+        "implementer",
+        runner="svisor-dsh",
+        model="allard-flash",
+        effort="medium",
+        scope="project",
+        cwd=repo,
+        home=paddock_home,
+    )
+    models.set_override(
+        "antigravity",
+        "ui",
+        runner="native",
+        scope="project",
+        cwd=repo,
+        home=paddock_home,
+    )
+
+    ss = _run_hook("SessionStart", {"hookEventName": "SessionStart", "cwd": str(repo)}, paddock_home)
+    msg = ss["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Paddock Antigravity models (swarm / subagent_alias):" in msg
+    assert "implementer=runner:svisor-dsh:allard-flash (pro)" in msg
+    assert "generalist=gemini-4-hydrogen-medium (flash)" in msg
+    assert "ui=gemini-4-neon-medium (pro)" in msg
+
+    # Truncation under MAX_SESSION_MSG_CHARS preserves the external runner summary line
+    memory.write_entry(
+        repo,
+        "user",
+        "long-note",
+        "B" * 24000,
+        {"type": "user", "status": "active", "verified": "human", "verified_on": "2026-11-30"},
+        "Long.\n",
+    )
+    ss_capped = _run_hook("SessionStart", {"hookEventName": "SessionStart", "cwd": str(repo)}, paddock_home)
+    capped_msg = ss_capped["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert len(capped_msg) <= agy_hooks.MAX_SESSION_MSG_CHARS
+    assert "...<truncated>" in capped_msg
+    assert "implementer=runner:svisor-dsh:allard-flash (pro)" in capped_msg
+
+
+def test_run_command_runner_gates_and_passthrough(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paddock_home = tmp_path / "paddock"
+    monkeypatch.setenv("PADDOCK_HOME", str(paddock_home))
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    wt = repo / ".worktrees" / "wt-run"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-b", "feat/wt-run", str(wt)],
+        check=True,
+        capture_output=True,
+    )
+
+    models.runner_add(
+        "svisor-dsh",
+        adapter="dsh",
+        api_key_env="SVISOR_API_KEY",
+        allow_git_mode=False,
+        scope="global",
+        cwd=repo,
+        home=paddock_home,
+    )
+    models.runner_add(
+        "git-dsh",
+        adapter="dsh",
+        api_key_env="SVISOR_API_KEY",
+        allow_git_mode=True,
+        scope="global",
+        cwd=repo,
+        home=paddock_home,
+    )
+    models.set_override(
+        "antigravity",
+        "implementer",
+        runner="svisor-dsh",
+        model="allard-flash",
+        effort="medium",
+        scope="project",
+        cwd=repo,
+        home=paddock_home,
+    )
+
+    specs_dir = repo / "docs" / "specs"
+    plans_dir = repo / "docs" / "plans"
+    specs_dir.mkdir(parents=True, exist_ok=True)
+    plans_dir.mkdir(parents=True, exist_ok=True)
+
+    t_user = datetime.datetime(2026, 11, 30, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    t_past = t_user.timestamp() - 60.0
+    t_future = t_user.timestamp() + 60.0
+
+    spec_file = specs_dir / "feat.md"
+    spec_file.write_text("# Spec\n", encoding="utf-8")
+    os.utime(spec_file, (t_future, t_future))
+
+    approved_plan = plans_dir / "approved.md"
+    approved_plan.write_text("### Task 1\n- Agent: paddock-implementer\n- Files: src/a.py\n", encoding="utf-8")
+    os.utime(approved_plan, (t_past, t_past))
+
+    unapproved_plan = plans_dir / "unapproved.md"
+    unapproved_plan.write_text("### Task 1\n- Agent: paddock-implementer\n- Files: src/a.py\n", encoding="utf-8")
+    os.utime(unapproved_plan, (t_future, t_future))
+
+    malformed_plan = plans_dir / "malformed.md"
+    malformed_plan.write_text("### Task 1\nMissing required headers.\n", encoding="utf-8")
+    os.utime(malformed_plan, (t_past, t_past))
+
+    transcript = tmp_path / "transcript.jsonl"
+    _write_transcript(
+        transcript,
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": t_user.isoformat().replace("+00:00", "Z"),
+                "content": "approved",
+            }
+        ],
+    )
+
+    def _run_cmd(cmd: str, *, hook_cwd: Path = repo, solo: bool = False) -> dict:
+        return _run_hook(
+            "PreToolUse",
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(hook_cwd),
+                "transcriptPath": str(transcript),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            },
+            paddock_home,
+            extra_env={"PADDOCK_SOLO": "1"} if solo else None,
+        )
+
+    # Passthrough on normal commands and runner.py --help
+    for normal_cmd in (
+        "python -m pytest -q tests/test_runner.py",
+        "git status --short",
+        "echo runner.py",
+        "uv run --no-project --script scripts/paddock_core/runner.py --help",
+    ):
+        assert _run_cmd(normal_cmd) == {"decision": "allow"}
+
+    # Fail-closed on nested shell wrappers, command chaining, and malformed quotes
+    for bad_cmd in (
+        'bash -c "python core/config/runner.py --mode quick --prompt hi"',
+        'python core/config/runner.py --mode quick --prompt "hi" && echo done',
+        'python core/config/runner.py --mode quick --prompt "unclosed',
+    ):
+        denied = _run_cmd(bad_cmd)
+        assert denied["decision"] == "deny"
+        assert "runner-guard" in denied["reason"]
+
+    # branch-guard: blocks quick/plan on main, allows diagnose/lookup on main, allows quick in worktree
+    deny_main = _run_cmd(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --cwd "{repo}" --mode quick --prompt "Fix src/a.py"'
+    )
+    assert deny_main["decision"] == "deny" and "branch-guard" in deny_main["reason"]
+
+    for readonly_mode in ("diagnose", "lookup"):
+        assert (
+            _run_cmd(
+                f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --cwd "{repo}" --mode {readonly_mode} --prompt "Inspect bug"'
+            )
+            == {"decision": "allow"}
+        )
+
+    assert (
+        _run_cmd(
+            'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --cwd .worktrees/wt-run --mode quick --prompt "Fix src/a.py"'
+        )
+        == {"decision": "allow"}
+    )
+    assert (
+        _run_cmd(
+            f'python -m paddock_core.runner --role implementer --cwd "{wt}" --mode quick --prompt "Fix src/a.py"'
+        )
+        == {"decision": "allow"}
+    )
+
+    # Mode: git blocked when allow_git_mode=false; allowed with safe intent when allow_git_mode=true
+    deny_git_blocked = _run_cmd(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --cwd "{wt}" --mode git --prompt "Commit feature changes"'
+    )
+    assert deny_git_blocked["decision"] == "deny" and "Mode: git blocked" in deny_git_blocked["reason"]
+
+    assert (
+        _run_cmd(
+            f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --runner git-dsh --cwd "{wt}" --mode git --prompt "Commit feature changes"'
+        )
+        == {"decision": "allow"}
+    )
+    deny_git_tags = _run_cmd(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --runner git-dsh --cwd "{wt}" --mode git --prompt "git push --tags"'
+    )
+    assert deny_git_tags["decision"] == "deny" and "Mode: git" in deny_git_tags["reason"]
+
+    # plan-gate: missing mode/plan, missing file, malformed plan, unapproved plan -> deny; approved -> allow
+    deny_no_plan = _run_cmd(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --cwd "{wt}" --prompt "Edit src/a.py"'
+    )
+    assert deny_no_plan["decision"] == "deny" and "plan-gate" in deny_no_plan["reason"]
+
+    deny_missing = _run_cmd(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --cwd "{wt}" --plan-path docs/plans/missing.md --prompt "Run"'
+    )
+    assert deny_missing["decision"] == "deny" and "does not exist" in deny_missing["reason"]
+
+    deny_malformed = _run_cmd(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --cwd "{wt}" --plan-path docs/plans/malformed.md --prompt "Run"'
+    )
+    assert deny_malformed["decision"] == "deny" and "Agent:" in deny_malformed["reason"]
+
+    deny_unapproved = _run_cmd(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --cwd "{wt}" --plan-path docs/plans/unapproved.md --prompt "Run"'
+    )
+    assert deny_unapproved["decision"] == "deny" and "Approval Gate 2" in deny_unapproved["reason"]
+
+    assert (
+        _run_cmd(
+            f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --cwd "{wt}" --plan-path docs/plans/approved.md --prompt "Run"'
+        )
+        == {"decision": "allow"}
+    )
+
+    # planner Gate 1 and builder plan requirement
+    deny_spec = _run_cmd(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --role planner --cwd "{wt}" --prompt "Plan docs/specs/feat.md"'
+    )
+    assert deny_spec["decision"] == "deny" and "Approval Gate 1" in deny_spec["reason"]
+
+    os.utime(spec_file, (t_past, t_past))
+    assert (
+        _run_cmd(
+            f'uv run --no-project --script scripts/paddock_core/runner.py --role planner --cwd "{wt}" --prompt "Plan docs/specs/feat.md"'
+        )
+        == {"decision": "allow"}
+    )
+
+    deny_builder_mode = _run_cmd(
+        f'uv run --no-project --script scripts/paddock_core/runner.py --role builder --cwd "{wt}" --mode quick --prompt "Build"'
+    )
+    assert deny_builder_mode["decision"] == "deny" and "builder requires" in deny_builder_mode["reason"]
+
+    assert (
+        _run_cmd(
+            f'uv run --no-project --script scripts/paddock_core/runner.py --role builder --cwd "{wt}" --plan-path docs/plans/approved.md --prompt "Build"'
+        )
+        == {"decision": "allow"}
+    )
+
+    # PADDOCK_SOLO=1 bypasses runner-guard
+    assert (
+        _run_cmd(
+            f'uv run --no-project --script scripts/paddock_core/runner.py --role implementer --cwd "{repo}" --mode quick --prompt "Fix src/a.py"',
+            solo=True,
+        )
+        == {"decision": "allow"}
+    )

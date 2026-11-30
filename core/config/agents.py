@@ -601,11 +601,179 @@ def render_antigravity_agent(agent: CanonicalAgent) -> str:
     return "\n".join(lines) + "\n" + body + "\n\n" + _antigravity_footer(agent.name) + "\n"
 
 
+def _native_claude_baseline_config(validated_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return a native-only schema_version=1 view for resolving Claude fallback models."""
+    baseline: dict[str, Any] = {"schema_version": models.SCHEMA_VERSION}
+    for key in ("preset", "tiers", "roles"):
+        if key in validated_cfg:
+            baseline[key] = validated_cfg[key]
+    overrides = validated_cfg.get("overrides")
+    if isinstance(overrides, dict):
+        clean_overrides: dict[str, dict[str, dict[str, str]]] = {}
+        for plat, role_map in overrides.items():
+            if not isinstance(role_map, dict):
+                continue
+            plat_clean: dict[str, dict[str, str]] = {}
+            for role, ov in role_map.items():
+                if not isinstance(ov, dict):
+                    continue
+                runner = ov.get("runner")
+                if runner is not None and runner != "native":
+                    continue
+                stripped = {k: v for k, v in ov.items() if k != "runner"}
+                if stripped:
+                    plat_clean[role] = stripped
+            if plat_clean:
+                clean_overrides[plat] = plat_clean
+        if clean_overrides:
+            baseline["overrides"] = clean_overrides
+    return baseline
+
+
+def _normalize_external_runner_binding(role: str, binding: dict[str, Any]) -> dict[str, Any]:
+    if role not in CANONICAL_ROLES:
+        raise ValueError(f"Unknown canonical role {role!r}")
+    runner_name = models.validate_runner_name(str(binding.get("runner") or ""))
+    raw_model = str(binding.get("model") or "")
+    raw_effort = binding.get("effort")
+    clean_model, clean_effort = models.validate_external_model_id(
+        raw_model,
+        str(raw_effort) if raw_effort is not None else None,
+    )
+    resolved_effort = clean_effort or models.DEFAULT_EFFORT
+
+    runner_cfg = binding.get("runner_config")
+    if runner_cfg is None:
+        runner_cfg = {}
+    elif not isinstance(runner_cfg, dict):
+        raise ValueError(f"Invalid runner_config for role {role!r}")
+
+    raw_on_error = runner_cfg.get("on_error", binding.get("on_error", models.DEFAULT_RUNNER_ON_ERROR))
+    if not isinstance(raw_on_error, str) or raw_on_error not in models.RUNNER_ON_ERROR_MODES:
+        raise ValueError(f"Invalid runner on_error mode {raw_on_error!r} for role {role!r}")
+
+    raw_allow_git = runner_cfg.get("allow_git_mode", binding.get("allow_git_mode", False))
+    if type(raw_allow_git) is not bool:
+        raise ValueError(f"Invalid allow_git_mode {raw_allow_git!r} for role {role!r}")
+
+    return {
+        "role": role,
+        "runner": runner_name,
+        "model": clean_model,
+        "effort": resolved_effort,
+        "on_error": raw_on_error,
+        "allow_git_mode": raw_allow_git,
+    }
+
+
+def _format_external_runner_marker(info: dict[str, Any]) -> str:
+    git_flag = "true" if info["allow_git_mode"] else "false"
+    return (
+        f"<!-- paddock:external-runner role={info['role']} runner={info['runner']} "
+        f"model={info['model']} effort={info['effort']} "
+        f"on_error={info['on_error']} allow_git_mode={git_flag} -->"
+    )
+
+
+def _format_claude_external_runner_section(
+    role: str,
+    *,
+    external_runner: dict[str, Any] | None = None,
+    bound_external_runners: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Render external CLI runner metadata comment and dispatch directive for Claude profiles."""
+    if role == "builder":
+        ordered: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        if bound_external_runners:
+            for cand_role in CANONICAL_ROLES:
+                if cand_role in bound_external_runners:
+                    ordered.append(
+                        _normalize_external_runner_binding(
+                            cand_role, bound_external_runners[cand_role]
+                        )
+                    )
+                    seen.add(cand_role)
+        if external_runner is not None and role not in seen:
+            ordered.append(_normalize_external_runner_binding(role, external_runner))
+        if not ordered:
+            return ""
+
+        lines = [_format_external_runner_marker(info) for info in ordered]
+        lines.extend(
+            [
+                "External CLI Runner Routing (`builder`):",
+                (
+                    "- One or more Claude roles are bound to external CLI runners. "
+                    "Dispatch bound roles via `paddock_core/runner.py` instead of native `Agent` "
+                    "(except `Mode: git` when `allow_git_mode` is `false`, which routes to native `Agent`)."
+                ),
+            ]
+        )
+        for info in ordered:
+            git_flag = "true" if info["allow_git_mode"] else "false"
+            git_note = (
+                "`Mode: git` permitted on external runner"
+                if info["allow_git_mode"]
+                else "except `Mode: git` (`allow_git_mode: false` -> native `Agent`)"
+            )
+            lines.append(
+                f"- `{info['role']}`: runner `{info['runner']}`, external model `{info['model']}`, "
+                f"effort `{info['effort']}`, `on_error: {info['on_error']}`, `allow_git_mode: {git_flag}` "
+                f"({git_note}; invoke `paddock_core/runner.py --platform claude --role {info['role']} "
+                f"--runner {info['runner']} --model {info['model']} --effort {info['effort']}`)."
+            )
+        if any(info["role"] == "builder" for info in ordered):
+            lines.append(
+                "- Frontmatter `model:` and `effort:` above remain valid native Claude fallback defaults "
+                "for `Mode: git` or `fallback_native`."
+            )
+        return "\n".join(lines)
+
+    if external_runner is None:
+        return ""
+
+    info = _normalize_external_runner_binding(role, external_runner)
+    git_flag = "true" if info["allow_git_mode"] else "false"
+    if info["allow_git_mode"]:
+        git_clause = (
+            "(`allow_git_mode` is `true`, so `Mode: git` may also use `paddock_core/runner.py`; "
+            "fall back to native `Agent` only when `on_error` is `fallback_native`)"
+        )
+    else:
+        git_clause = (
+            "(except `Mode: git` when `allow_git_mode` is `false` — route `Mode: git` to native `Agent`)"
+        )
+    return "\n".join(
+        [
+            _format_external_runner_marker(info),
+            f"External CLI Runner (`{info['role']}`):",
+            (
+                f"- Configured runner: `{info['runner']}` (external model: `{info['model']}`, "
+                f"effort: `{info['effort']}`, `on_error`: `{info['on_error']}`, "
+                f"`allow_git_mode`: `{git_flag}`)."
+            ),
+            (
+                f"- Dispatch `{info['role']}` via `paddock_core/runner.py` "
+                f"(`--platform claude --role {info['role']} --runner {info['runner']} "
+                f"--model {info['model']} --effort {info['effort']}`) instead of native `Agent` "
+                f"{git_clause}."
+            ),
+            (
+                "- Frontmatter `model:` and `effort:` above remain valid native Claude fallback defaults "
+                "for `Mode: git` or `fallback_native`."
+            ),
+        ]
+    )
+
+
 def render_claude_agent(
     agent: CanonicalAgent,
     *,
     model: str,
     effort: str | None = None,
+    external_runner: dict[str, Any] | None = None,
+    bound_external_runners: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Compile a canonical agent into Claude Code `<role>.md` format."""
     if "claude" not in agent.platforms:
@@ -629,7 +797,15 @@ def render_claude_agent(
     lines.append("---")
 
     body = agent.body.replace("\r\n", "\n").replace("\r", "\n").rstrip()
-    return "\n".join(lines) + "\n" + body + "\n\n" + _claude_footer(agent.name) + "\n"
+    base_rendered = "\n".join(lines) + "\n" + body + "\n\n" + _claude_footer(agent.name) + "\n"
+    annotation = _format_claude_external_runner_section(
+        agent.name,
+        external_runner=external_runner,
+        bound_external_runners=bound_external_runners,
+    )
+    if not annotation:
+        return base_rendered
+    return base_rendered + "\n" + annotation + "\n"
 
 
 def _render_loaded_platform(
@@ -643,31 +819,69 @@ def _render_loaded_platform(
         )
 
     rendered: dict[str, str] = {}
-    for role in CANONICAL_ROLES:
-        agent = canonical.get(role)
-        if agent is None or platform not in agent.platforms:
-            continue
-        if platform == "antigravity":
+    if platform == "antigravity":
+        for role in CANONICAL_ROLES:
+            agent = canonical.get(role)
+            if agent is None or platform not in agent.platforms:
+                continue
             filename = f"paddock-{role}.md"
             if filename not in ALLOWED_ANTIGRAVITY_FILENAMES:
                 raise ValueError(f"Unexpected Antigravity agent filename: {filename!r}")
             rendered[filename] = render_antigravity_agent(agent)
-        else:
-            filename = f"{role}.md"
-            if filename not in ALLOWED_CLAUDE_FILENAMES:
-                raise ValueError(f"Unexpected Claude agent filename: {filename!r}")
-            resolved = models.resolve_role(
+        return rendered
+
+    claude_roles: list[tuple[str, CanonicalAgent, dict[str, Any]]] = []
+    bound_external: dict[str, dict[str, Any]] = {}
+    for role in CANONICAL_ROLES:
+        agent = canonical.get(role)
+        if agent is None or "claude" not in agent.platforms:
+            continue
+        resolved = models.resolve_role(
+            "claude",
+            role,
+            global_cfg=validated_cfg,
+            project_cfg={},
+            _layers_loaded=True,
+        )
+        claude_roles.append((role, agent, resolved))
+        if resolved.get("runner", "native") != "native":
+            bound_external[role] = {
+                "role": role,
+                "runner": resolved["runner"],
+                "model": resolved["model"],
+                "effort": resolved.get("effort") or models.DEFAULT_EFFORT,
+                "runner_config": resolved.get("runner_config"),
+            }
+
+    native_baseline_cfg = _native_claude_baseline_config(validated_cfg) if bound_external else None
+    for role, agent, resolved in claude_roles:
+        filename = f"{role}.md"
+        if filename not in ALLOWED_CLAUDE_FILENAMES:
+            raise ValueError(f"Unexpected Claude agent filename: {filename!r}")
+
+        ext_info = bound_external.get(role)
+        if ext_info is not None:
+            assert native_baseline_cfg is not None
+            fb_resolved = models.resolve_role(
                 "claude",
                 role,
-                global_cfg=validated_cfg,
+                global_cfg=native_baseline_cfg,
                 project_cfg={},
                 _layers_loaded=True,
             )
-            rendered[filename] = render_claude_agent(
-                agent,
-                model=resolved["model"],
-                effort=resolved.get("effort"),
-            )
+            frontmatter_model = fb_resolved["model"]
+            frontmatter_effort = fb_resolved.get("effort")
+        else:
+            frontmatter_model = resolved["model"]
+            frontmatter_effort = resolved.get("effort")
+
+        rendered[filename] = render_claude_agent(
+            agent,
+            model=frontmatter_model,
+            effort=frontmatter_effort,
+            external_runner=ext_info,
+            bound_external_runners=bound_external if role == "builder" and bound_external else None,
+        )
     return rendered
 
 
