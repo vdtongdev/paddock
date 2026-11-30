@@ -65,6 +65,8 @@ if "--help" in args:
 
 prompt = ""
 if args and args[-1] == "-":
+    # Reconfigure preserves universal-newline translation for Windows subprocess.run(text=True) pipes.
+    sys.stdin.reconfigure(encoding="utf-8")
     prompt = sys.stdin.read()
 elif args:
     prompt = args[-1]
