@@ -62,6 +62,8 @@ Upgrade both the `paddock` CLI and detected platform plugins to the latest GitHu
 paddock update
 ```
 
+When the installed CLI already matches the target release tag, `paddock update` skips `uv tool install --force` and syncs plugins in-process unless `--force` is passed.
+
 Common options:
 
 ```bash
@@ -72,17 +74,20 @@ paddock update --check
 paddock update --version vX.Y.Z
 paddock update --main
 
+# Force CLI reinstall via uv even when the installed version already matches the target release tag
+paddock update --force
+
 # Resync platform plugins from the currently installed package without running uv
 paddock update --plugins-only
 ```
 
 *(Also supports `--platform <antigravity|claude|all>`, `--dry-run`, `--home <dir>`, and `--json`.)*
 
-> **Windows note:** On Windows, `paddock update` detects `uv tool`-installed `paddock.exe` self-invocation upfront and refuses to overwrite itself (and also catches `WinError 5` / `WinError 32` file-lock errors), leaving installed plugins and `~/.paddock/` untouched and printing the two recovery commands to run directly in your terminal:
+> **Windows note:** When upgrading a `uv tool`-installed `paddock.exe` on Windows, `paddock update` launches a detached background PowerShell helper (`pwsh` or `powershell`) and exits immediately so Windows releases the file lock. The helper waits for `paddock.exe` to exit, runs `uv tool install --force ...` followed by `paddock install --update`, and writes a log to `~/.paddock/logs/update-*.log` (or `$PADDOCK_HOME/logs/` when `PADDOCK_HOME` is set). If PowerShell is unavailable or background launch fails, `paddock update` leaves installed plugins and `~/.paddock/` untouched and prints the fallback commands to run manually:
 >
 > ```bash
 > uv tool install --force git+https://github.com/vdtongdev/paddock.git@<ref>
-> paddock install
+> paddock install --update
 > ```
 
 ### Uninstall
