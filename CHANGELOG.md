@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-01
+
 ### Fixed
 - Decode UTF-8 BOM (`utf-8-sig`) in `core/config/runner.py` (`_parse_dsh_patch_file`, `_validate_plan_path`, `_script_supports_help_probe`, and synced `paddock_core/runner.py` copies) so BOM-prefixed `cordis.patch.yml`, plan, and helper script files parse cleanly, with regression coverage (`test_dsh_cordis_patch_utf8_bom_applies_effort_override`) in `tests/test_runner.py`.
 
@@ -98,7 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean 3,000-character problem truncation in `format_problems_capped()` without emitting a leading `; ...` prefix.
 - In-place atomic Antigravity plugin reinstall in `scripts/install.py` with stale-entry pruning to prevent Windows `[WinError 32]` directory handle locks.
 
-[Unreleased]: https://github.com/vdtongdev/paddock/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/vdtongdev/paddock/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/vdtongdev/paddock/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/vdtongdev/paddock/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/vdtongdev/paddock/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/vdtongdev/paddock/compare/v0.3.0...v0.3.1
