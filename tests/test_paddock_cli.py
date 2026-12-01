@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -890,7 +891,7 @@ def test_update_windows_self_update_lock_leaves_plugins_untouched(
     assert len(uv_calls) == 1
     err_lines = [line.strip() for line in cap.err.splitlines() if line.strip()]
     expected_line_1 = "uv tool install --force git+https://github.com/vdtongdev/paddock.git@v0.3.0"
-    expected_line_2 = "paddock install"
+    expected_line_2 = "paddock install --update"
     assert expected_line_1 in err_lines
     assert expected_line_2 in err_lines
     assert err_lines.index(expected_line_2) == err_lines.index(expected_line_1) + 1
@@ -909,6 +910,8 @@ def test_update_windows_uv_tool_self_invocation_skips_uv_and_leaves_plugins_unto
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Simulates Windows `uv tool` self-invocation with PowerShell absent (`pwsh`/`powershell` -> None),
+    # exercising the `locked` fallback without spawning uv or a background helper.
     tool_venv = tmp_path / "uv" / "tools" / "paddock"
     (tool_venv / "Scripts").mkdir(parents=True)
     (tool_venv / "uv-receipt.toml").write_text(
@@ -947,7 +950,7 @@ def test_update_windows_uv_tool_self_invocation_skips_uv_and_leaves_plugins_unto
     cap = capsys.readouterr()
     err_lines = [line.strip() for line in cap.err.splitlines() if line.strip()]
     expected_line_1 = "uv tool install --force git+https://github.com/vdtongdev/paddock.git@v0.3.1"
-    expected_line_2 = "paddock install"
+    expected_line_2 = "paddock install --update"
     assert expected_line_1 in err_lines
     assert expected_line_2 in err_lines
     assert err_lines.index(expected_line_2) == err_lines.index(expected_line_1) + 1
@@ -1038,6 +1041,693 @@ def test_is_windows_uv_tool_self_invocation_edge_cases(
     missing_uv = json.loads(capsys.readouterr().out)
     assert missing_uv["status"] == "error"
     assert "not found on PATH" in missing_uv["error"]
+
+
+class _FakePopenProc:
+    def __init__(self, pid: int = 12345) -> None:
+        self.pid = pid
+
+
+def _setup_windows_uv_tool_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    tool_venv = tmp_path / "uv" / "tools" / "paddock"
+    (tool_venv / "Scripts").mkdir(parents=True, exist_ok=True)
+    (tool_venv / "uv-receipt.toml").write_text(
+        "[tool]\n"
+        'requirements = [{ name = "paddock", git = "https://github.com/vdtongdev/paddock.git?rev=v0.1.0" }]\n'
+        'entrypoints = [{ name = "paddock", install-path = "C:/Users/example/.local/bin/paddock.exe", from = "paddock" }]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+    monkeypatch.setattr(updater.sys, "prefix", str(tool_venv))
+    monkeypatch.setattr(updater.sys, "executable", str(tool_venv / "Scripts" / "python.exe"))
+    return tool_venv
+
+
+def _seed_antigravity_sentinel(
+    home_dir: Path,
+    manifest_text: str = '{"name":"paddock","version":"0.0.1","sentinel":true}\n',
+) -> Path:
+    (home_dir / ".gemini").mkdir(parents=True, exist_ok=True)
+    agy_plugin = home_dir / ".gemini" / "config" / "plugins" / "paddock"
+    agy_plugin.mkdir(parents=True, exist_ok=True)
+    plugin_json = agy_plugin / "plugin.json"
+    plugin_json.write_text(manifest_text, encoding="utf-8")
+    return plugin_json
+
+
+def test_update_up_to_date_fast_path_and_error_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    current_tag = f"v{paddock.__version__}"
+    sentinel_manifest = '{"name":"paddock","version":"0.0.1","sentinel":true}\n'
+    fake_home = tmp_path / "home"
+    sentinel_path = _seed_antigravity_sentinel(fake_home, sentinel_manifest)
+
+    which_calls: list[str] = []
+    monkeypatch.setattr(
+        updater.shutil,
+        "which",
+        lambda name: (which_calls.append(name), None)[1],
+    )
+    monkeypatch.setattr(
+        updater.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("subprocess.run must not run")),
+    )
+    monkeypatch.setattr(
+        updater.subprocess,
+        "Popen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("subprocess.Popen must not run")),
+    )
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda req, timeout=15.0: _FakeHTTPResponse({"tag_name": current_tag}),
+    )
+
+    # --json mode via GitHub Release tag matching __version__
+    assert cli.main(["update", "--home", str(fake_home), "--json"]) == 0
+    up_json = json.loads(capsys.readouterr().out)
+    assert up_json["action"] == "update"
+    assert up_json["mode"] == "full"
+    assert up_json["status"] == "up-to-date"
+    assert up_json["ok"] is True
+    assert up_json["cli_skipped"] is True
+    assert up_json["exit_code"] == 0
+    assert up_json["current_version"] == paddock.__version__
+    assert up_json["target_ref"] == current_tag
+    assert up_json["target_tag"] == current_tag
+    assert up_json["ref_source"] == "github-api"
+    assert up_json["messages"][0] == f"Paddock CLI is already up to date (v{paddock.__version__}); synced plugins."
+    assert up_json["plugin_install"]["action"] == "install"
+    assert "uv" not in which_calls
+    assert sentinel_path.read_text(encoding="utf-8") != sentinel_manifest
+
+    # Text mode also short-circuits before Windows detached helper under uv tool self-invocation
+    text_home = tmp_path / "text_home"
+    text_sentinel = _seed_antigravity_sentinel(text_home, sentinel_manifest)
+    _setup_windows_uv_tool_env(tmp_path, monkeypatch)
+    which_calls.clear()
+
+    assert cli.main(["update", "--version", current_tag, "--home", str(text_home)]) == 0
+    cap_text = capsys.readouterr()
+    assert cap_text.err == ""
+    out_lines = cap_text.out.splitlines()
+    assert out_lines[0] == f"Paddock CLI is already up to date (v{paddock.__version__}); synced plugins."
+    assert any("Installed Antigravity plugin" in line for line in out_lines)
+    assert "uv" not in which_calls
+    assert "pwsh" not in which_calls
+    assert "powershell" not in which_calls
+    assert text_sentinel.read_text(encoding="utf-8") != sentinel_manifest
+
+    # Plugin sync failure on the fast path returns error payload with redacted secrets
+    secret_a = "ghp_fastSyncSecretToken999"
+    secret_b = "github_pat_fastSyncSecret888"
+    monkeypatch.setenv("GITHUB_TOKEN", secret_a)
+    monkeypatch.setenv("GH_TOKEN", secret_b)
+    monkeypatch.setattr(
+        installer,
+        "install_targets",
+        lambda **kwargs: (_ for _ in ()).throw(
+            RuntimeError(f"sync failed: Authorization: Bearer {secret_a} {secret_b}")
+        ),
+    )
+
+    assert cli.main(["update", "--version", current_tag, "--home", str(fake_home), "--json"]) == 1
+    err_json = json.loads(capsys.readouterr().out)
+    assert err_json["action"] == "update"
+    assert err_json["mode"] == "full"
+    assert err_json["status"] == "error"
+    assert err_json["ok"] is False
+    assert err_json["exit_code"] == 1
+    assert err_json["target_ref"] == current_tag
+    assert secret_a not in err_json["error"]
+    assert secret_b not in err_json["error"]
+    assert "[REDACTED]" in err_json["error"]
+
+    assert cli.main(["update", "--version", current_tag, "--home", str(fake_home)]) == 1
+    cap_err = capsys.readouterr()
+    assert cap_err.out == ""
+    assert cap_err.err.startswith("error: ")
+    assert secret_a not in cap_err.err
+    assert secret_b not in cap_err.err
+    assert "[REDACTED]" in cap_err.err
+
+
+def test_update_force_bypasses_fast_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    current_tag = f"v{paddock.__version__}"
+    fake_home = tmp_path / "home"
+    (fake_home / ".gemini").mkdir(parents=True)
+
+    # Non-self-invocation: --force runs synchronous uv + upgraded paddock install
+    monkeypatch.setattr(updater.sys, "platform", "linux")
+    monkeypatch.setattr(
+        updater.shutil,
+        "which",
+        lambda name: f"/mock/bin/{name}" if name in ("uv", "paddock") else None,
+    )
+    run_calls: list[list[str]] = []
+
+    def _run_force(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        run_calls.append(list(args))
+        if Path(args[0]).name == "paddock":
+            return _completed(
+                args,
+                returncode=0,
+                stdout=json.dumps({"action": "install", "platforms": ["antigravity"]}),
+            )
+        return _completed(args, returncode=0)
+
+    monkeypatch.setattr(updater.subprocess, "run", _run_force)
+    monkeypatch.setattr(
+        updater.subprocess,
+        "Popen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Popen must not run")),
+    )
+
+    assert cli.main(["update", "--version", current_tag, "--force", "--home", str(fake_home), "--json"]) == 0
+    force_json = json.loads(capsys.readouterr().out)
+    assert force_json["status"] == "updated"
+    assert force_json["target_ref"] == current_tag
+    assert run_calls == [
+        [
+            "/mock/bin/uv",
+            "tool",
+            "install",
+            "--force",
+            f"git+https://github.com/vdtongdev/paddock.git@{current_tag}",
+        ],
+        [
+            "/mock/bin/paddock",
+            "install",
+            "--update",
+            "--home",
+            str(fake_home.resolve()),
+            "--json",
+        ],
+    ]
+
+    # Windows uv tool self-invocation: --force bypasses fast path and spawns detached helper
+    _setup_windows_uv_tool_env(tmp_path, monkeypatch)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    monkeypatch.setattr(updater.tempfile, "tempdir", str(staging_dir))
+    monkeypatch.setattr(
+        updater.shutil,
+        "which",
+        lambda name: {"uv": "C:\\uv\\uv.exe", "pwsh": "C:\\pwsh\\pwsh.exe"}.get(name),
+    )
+    monkeypatch.setattr(
+        updater.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("subprocess.run must not run")),
+    )
+    popen_calls: list[tuple[list[str], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        updater.subprocess,
+        "Popen",
+        lambda args, **kwargs: (popen_calls.append((list(args), dict(kwargs))), _FakePopenProc(51515))[1],
+    )
+
+    assert cli.main(["update", "--version", current_tag, "--force", "--home", str(fake_home), "--json"]) == 0
+    sched_json = json.loads(capsys.readouterr().out)
+    assert sched_json["status"] == "scheduled"
+    assert sched_json["ok"] is True
+    assert sched_json["exit_code"] == 0
+    assert sched_json["detached"] is True
+    assert sched_json["helper_pid"] == 51515
+    assert sched_json["target_ref"] == current_tag
+    assert len(popen_calls) == 1
+    job_path = Path(popen_calls[0][0][-1])
+    job_data = json.loads(job_path.read_text(encoding="utf-8"))
+    assert job_data["tool_spec"] == f"git+https://github.com/vdtongdev/paddock.git@{current_tag}"
+
+
+def test_update_dry_run_up_to_date_and_force(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    current_tag = f"v{paddock.__version__}"
+    sentinel_manifest = '{"name":"paddock","version":"0.0.1","sentinel":true}\n'
+    fake_home = tmp_path / "home"
+    sentinel_path = _seed_antigravity_sentinel(fake_home, sentinel_manifest)
+
+    _setup_windows_uv_tool_env(tmp_path, monkeypatch)
+    which_calls: list[str] = []
+    monkeypatch.setattr(
+        updater.shutil,
+        "which",
+        lambda name: (which_calls.append(name), None)[1],
+    )
+    monkeypatch.setattr(
+        updater.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("subprocess.run must not run")),
+    )
+    monkeypatch.setattr(
+        updater.subprocess,
+        "Popen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("subprocess.Popen must not run")),
+    )
+
+    assert cli.main(["update", "--version", current_tag, "--dry-run", "--home", str(fake_home), "--json"]) == 0
+    dry_json = json.loads(capsys.readouterr().out)
+    assert dry_json["mode"] == "dry-run"
+    assert dry_json["status"] == "dry-run"
+    assert dry_json["ok"] is True
+    assert dry_json["exit_code"] == 0
+    assert dry_json["messages"][0] == f"[dry-run] Paddock CLI is already up to date (v{paddock.__version__}); skipping uv reinstall"
+    assert not any("uv tool install --force" in m for m in dry_json["messages"])
+    assert any("[dry-run] copy" in m for m in dry_json["messages"])
+    assert "uv" not in which_calls
+    assert sentinel_path.read_text(encoding="utf-8") == sentinel_manifest
+
+    # Text mode
+    assert cli.main(["update", "--version", current_tag, "--dry-run", "--home", str(fake_home)]) == 0
+    cap_text = capsys.readouterr()
+    assert cap_text.err == ""
+    assert f"[dry-run] Paddock CLI is already up to date (v{paddock.__version__}); skipping uv reinstall" in cap_text.out
+    assert "uv tool install --force" not in cap_text.out
+    assert "[dry-run] copy" in cap_text.out
+    assert sentinel_path.read_text(encoding="utf-8") == sentinel_manifest
+
+    # --dry-run --force keeps uv reinstall preview
+    assert (
+        cli.main(["update", "--version", current_tag, "--dry-run", "--force", "--home", str(fake_home), "--json"])
+        == 0
+    )
+    dry_force_json = json.loads(capsys.readouterr().out)
+    assert dry_force_json["messages"][0] == (
+        f"[dry-run] run: uv tool install --force git+https://github.com/vdtongdev/paddock.git@{current_tag}"
+    )
+    assert not any("skipping uv reinstall" in m for m in dry_force_json["messages"])
+    assert sentinel_path.read_text(encoding="utf-8") == sentinel_manifest
+
+
+def test_update_windows_detached_self_update_and_home_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (major, minor, _patch), _ = version.parse_semver(paddock.__version__)
+    newer_tag = f"v{major}.{minor + 1}.0"
+    sentinel_manifest = '{"name":"paddock","version":"0.0.1","sentinel":true}\n'
+    fake_home = tmp_path / "home"
+    sentinel_path = _seed_antigravity_sentinel(fake_home, sentinel_manifest)
+
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    monkeypatch.setattr(updater.tempfile, "tempdir", str(staging_dir))
+    _setup_windows_uv_tool_env(tmp_path, monkeypatch)
+
+    secret_a = "ghp_detachedSecretToken111"
+    secret_b = "github_pat_detachedSecretToken222"
+    monkeypatch.setenv("GITHUB_TOKEN", secret_a)
+    monkeypatch.setenv("GH_TOKEN", secret_b)
+
+    monkeypatch.setattr(
+        updater.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("subprocess.run must not run")),
+    )
+    popen_calls: list[tuple[list[str], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        updater.subprocess,
+        "Popen",
+        lambda args, **kwargs: (popen_calls.append((list(args), dict(kwargs))), _FakePopenProc(42424))[1],
+    )
+
+    # 1. Newer tag from GitHub API: `pwsh` preferred over `powershell`, defaults to `home_dir/.paddock/logs`
+    pwsh_path = r"C:\Program Files\PowerShell\7\pwsh.exe"
+    powershell_path = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    uv_path = r"C:\uv\uv.exe"
+    paddock_bin_path = r"C:\Users\example\.local\bin\paddock.exe"
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda req, timeout=15.0: _FakeHTTPResponse({"tag_name": newer_tag}),
+    )
+    monkeypatch.setattr(
+        updater.shutil,
+        "which",
+        lambda name: {
+            "uv": uv_path,
+            "pwsh": pwsh_path,
+            "powershell": powershell_path,
+            "paddock": paddock_bin_path,
+        }.get(name),
+    )
+
+    assert cli.main(["update", "--platform", "antigravity", "--home", str(fake_home), "--json"]) == 0
+    sched = json.loads(capsys.readouterr().out)
+
+    assert len(popen_calls) == 1
+    cmd_1, kwargs_1 = popen_calls[-1]
+    script_path_1 = Path(cmd_1[cmd_1.index("-File") + 1])
+    job_path_1 = Path(cmd_1[cmd_1.index("-JobFile") + 1])
+    assert script_path_1.name == "run_update.ps1"
+    assert job_path_1.name == "job.json"
+    assert script_path_1.parent == job_path_1.parent
+    assert script_path_1.parent.name.startswith("paddock-update-")
+    assert cmd_1 == [
+        pwsh_path,
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script_path_1),
+        "-JobFile",
+        str(job_path_1),
+    ]
+    assert kwargs_1["stdin"] is subprocess.DEVNULL
+    assert kwargs_1["stdout"] is subprocess.DEVNULL
+    assert kwargs_1["stderr"] is subprocess.DEVNULL
+    assert kwargs_1["close_fds"] is True
+    assert kwargs_1["creationflags"] == (0x00000200 | 0x08000000)
+
+    job_raw_1 = job_path_1.read_text(encoding="utf-8")
+    ps1_raw_1 = script_path_1.read_text(encoding="utf-8")
+    for secret in (secret_a, secret_b):
+        assert secret not in job_raw_1
+        assert secret not in ps1_raw_1
+
+    assert "invoke-expression" not in ps1_raw_1.lower()
+    assert "ConvertFrom-Json" in ps1_raw_1
+    assert "& $job.uv_bin" in ps1_raw_1
+    assert "& $paddockBin" in ps1_raw_1
+    assert "finally" in ps1_raw_1
+    assert "Remove-Item" in ps1_raw_1
+
+    job_1 = json.loads(job_raw_1)
+    expected_home_paddock = fake_home.resolve() / ".paddock"
+    log_path_1 = Path(job_1["log_path"])
+    assert job_1["parent_pid"] == os.getpid()
+    assert job_1["uv_bin"] == uv_path
+    assert job_1["tool_spec"] == f"git+https://github.com/vdtongdev/paddock.git@{newer_tag}"
+    assert job_1["paddock_bin"] == paddock_bin_path
+    assert job_1["install_args"] == [
+        "install",
+        "--update",
+        "--platform",
+        "antigravity",
+        "--home",
+        str(fake_home.resolve()),
+    ]
+    assert job_1["paddock_home"] == ""
+    assert log_path_1.parent == expected_home_paddock / "logs"
+    assert (expected_home_paddock / "logs").is_dir()
+    assert re.fullmatch(r"update-\d{8}-\d{6}-\d+\.log", log_path_1.name)
+
+    assert sched == {
+        "action": "update",
+        "mode": "full",
+        "status": "scheduled",
+        "ok": True,
+        "exit_code": 0,
+        "detached": True,
+        "helper_pid": 42424,
+        "log_path": job_1["log_path"],
+        "current_version": paddock.__version__,
+        "target_ref": newer_tag,
+        "target_tag": newer_tag,
+        "ref_source": "github-api",
+        "messages": [
+            f"Started background Paddock update (v{paddock.__version__} -> {newer_tag}).",
+            f"Log: {job_1['log_path']}",
+        ],
+    }
+    assert sentinel_path.read_text(encoding="utf-8") == sentinel_manifest
+
+    # 2. `powershell` fallback when `pwsh` absent + `--main` + text stdout + `PADDOCK_HOME` over `home_dir/.paddock`
+    env_paddock_home = tmp_path / "env_paddock_home"
+    monkeypatch.setenv("PADDOCK_HOME", str(env_paddock_home))
+    monkeypatch.setattr(
+        updater.shutil,
+        "which",
+        lambda name: {"uv": uv_path, "powershell": powershell_path}.get(name),
+    )
+
+    assert cli.main(["update", "--main", "--home", str(fake_home)]) == 0
+    cap_main = capsys.readouterr()
+    assert cap_main.err == ""
+    assert len(popen_calls) == 2
+    cmd_2, _ = popen_calls[-1]
+    assert cmd_2[0] == powershell_path
+    job_2 = json.loads(Path(cmd_2[cmd_2.index("-JobFile") + 1]).read_text(encoding="utf-8"))
+    assert job_2["tool_spec"] == "git+https://github.com/vdtongdev/paddock.git@main"
+    assert job_2["paddock_bin"] == ""
+    assert job_2["install_args"] == ["install", "--update", "--home", str(fake_home.resolve())]
+    assert job_2["paddock_home"] == ""
+    assert Path(job_2["log_path"]).parent == env_paddock_home.resolve() / "logs"
+    assert cap_main.out.splitlines() == [
+        f"Started background Paddock update (v{paddock.__version__} -> main).",
+        f"Log: {job_2['log_path']}",
+    ]
+
+    # 3. Explicit `paddock_home` wins over `PADDOCK_HOME` and `home_dir/.paddock` (with `--force` + `repo`)
+    explicit_paddock_home = tmp_path / "explicit_paddock_home"
+    current_tag = f"v{paddock.__version__}"
+    assert (
+        updater.run_update(
+            version=current_tag,
+            force=True,
+            platform="claude",
+            home_dir=fake_home,
+            paddock_home=explicit_paddock_home,
+            repo=REPO_ROOT,
+            json_output=True,
+        )
+        == 0
+    )
+    sched_3 = json.loads(capsys.readouterr().out)
+    assert sched_3["status"] == "scheduled"
+    assert len(popen_calls) == 3
+    cmd_3, _ = popen_calls[-1]
+    job_3 = json.loads(Path(cmd_3[cmd_3.index("-JobFile") + 1]).read_text(encoding="utf-8"))
+    assert Path(job_3["log_path"]).parent == explicit_paddock_home.resolve() / "logs"
+    assert job_3["paddock_home"] == str(explicit_paddock_home.resolve())
+    assert job_3["tool_spec"] == f"git+https://github.com/vdtongdev/paddock.git@{current_tag}"
+    assert job_3["install_args"] == [
+        "install",
+        "--update",
+        "--platform",
+        "claude",
+        "--home",
+        str(fake_home.resolve()),
+        "--repo",
+        str(REPO_ROOT),
+    ]
+    assert sentinel_path.read_text(encoding="utf-8") == sentinel_manifest
+
+
+def test_update_windows_detached_fallback_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (major, minor, _patch), _ = version.parse_semver(paddock.__version__)
+    newer_tag = f"v{major}.{minor + 1}.0"
+    sentinel_manifest = '{"name":"paddock","version":"0.0.1","sentinel":true}\n'
+    fake_home = tmp_path / "home"
+    sentinel_path = _seed_antigravity_sentinel(fake_home, sentinel_manifest)
+
+    _setup_windows_uv_tool_env(tmp_path, monkeypatch)
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    monkeypatch.setattr(updater.tempfile, "tempdir", str(staging_dir))
+
+    created_tmp_dirs: list[Path] = []
+    real_mkdtemp = updater.tempfile.mkdtemp
+
+    def _tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        created = real_mkdtemp(*args, **kwargs)
+        created_tmp_dirs.append(Path(created))
+        return created
+
+    monkeypatch.setattr(updater.tempfile, "mkdtemp", _tracking_mkdtemp)
+    monkeypatch.setattr(
+        updater.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("subprocess.run must not run")),
+    )
+
+    # 1. Missing PowerShell falls back to `locked` with no leftover temp dirs and plugins untouched
+    monkeypatch.setattr(
+        updater.shutil,
+        "which",
+        lambda name: r"C:\uv\uv.exe" if name == "uv" else None,
+    )
+    monkeypatch.setattr(
+        updater.subprocess,
+        "Popen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Popen must not run without PowerShell")),
+    )
+
+    assert cli.main(["update", "--version", newer_tag, "--home", str(fake_home), "--json"]) == 1
+    locked_no_ps = json.loads(capsys.readouterr().out)
+    assert locked_no_ps["status"] == "locked"
+    assert locked_no_ps["ok"] is False
+    assert locked_no_ps["exit_code"] == 1
+    assert locked_no_ps["recovery_commands"] == [
+        f"uv tool install --force git+https://github.com/vdtongdev/paddock.git@{newer_tag}",
+        "paddock install --update",
+    ]
+    assert list(staging_dir.iterdir()) == []
+    assert sentinel_path.read_text(encoding="utf-8") == sentinel_manifest
+
+    # 2. `subprocess.Popen` raising OSError removes `paddock-update-*` temp dir and falls back to `locked`
+    monkeypatch.setattr(
+        updater.shutil,
+        "which",
+        lambda name: {"uv": r"C:\uv\uv.exe", "pwsh": r"C:\pwsh\pwsh.exe"}.get(name),
+    )
+
+    def _fail_popen(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("spawn blocked")
+
+    monkeypatch.setattr(updater.subprocess, "Popen", _fail_popen)
+
+    assert cli.main(["update", "--version", newer_tag, "--home", str(fake_home), "--json"]) == 1
+    locked_ose = json.loads(capsys.readouterr().out)
+    assert len(created_tmp_dirs) == 1
+    assert created_tmp_dirs[0].name.startswith("paddock-update-")
+    assert not created_tmp_dirs[0].exists()
+    assert list(staging_dir.iterdir()) == []
+    assert locked_ose["status"] == "locked"
+    assert locked_ose["ok"] is False
+    assert locked_ose["exit_code"] == 1
+    assert locked_ose["recovery_commands"][-1] == "paddock install --update"
+    assert sentinel_path.read_text(encoding="utf-8") == sentinel_manifest
+
+    assert cli.main(["update", "--version", newer_tag, "--home", str(fake_home)]) == 1
+    cap_err = capsys.readouterr()
+    assert len(created_tmp_dirs) == 2
+    assert not created_tmp_dirs[1].exists()
+    assert list(staging_dir.iterdir()) == []
+    err_lines = [line.strip() for line in cap_err.err.splitlines() if line.strip()]
+    assert err_lines[-1] == "paddock install --update"
+    assert sentinel_path.read_text(encoding="utf-8") == sentinel_manifest
+
+
+def test_update_check_and_plugins_only_invariance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (major, minor, _patch), _ = version.parse_semver(paddock.__version__)
+    current_tag = f"v{paddock.__version__}"
+    newer_tag = f"v{major}.{minor + 1}.0"
+    sentinel_manifest = '{"name":"paddock","version":"0.0.1","sentinel":true}\n'
+    fake_home = tmp_path / "home"
+    sentinel_path = _seed_antigravity_sentinel(fake_home, sentinel_manifest)
+
+    _setup_windows_uv_tool_env(tmp_path, monkeypatch)
+
+    def _guard_which(name: str) -> str | None:
+        if name in ("uv", "pwsh", "powershell"):
+            raise AssertionError(f"{name} must not be looked up")
+        return None
+
+    monkeypatch.setattr(updater.shutil, "which", _guard_which)
+    monkeypatch.setattr(
+        updater.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("subprocess.run must not run")),
+    )
+    monkeypatch.setattr(
+        updater.subprocess,
+        "Popen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("subprocess.Popen must not run")),
+    )
+
+    # --check matching __version__ in --json and text modes
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda req, timeout=15.0: _FakeHTTPResponse({"tag_name": current_tag}),
+    )
+    assert cli.main(["update", "--check", "--json"]) == 0
+    check_json = json.loads(capsys.readouterr().out)
+    assert check_json == {
+        "action": "update",
+        "mode": "check",
+        "status": "up-to-date",
+        "ok": True,
+        "exit_code": 0,
+        "current_version": paddock.__version__,
+        "target_ref": current_tag,
+        "target_tag": current_tag,
+        "ref_source": "github-api",
+        "update_available": False,
+    }
+
+    assert cli.main(["update", "--check"]) == 0
+    cap_check = capsys.readouterr()
+    assert cap_check.err == ""
+    assert cap_check.out.strip() == f"Paddock is up to date (v{paddock.__version__}; latest: {current_tag})."
+
+    # --check with newer tag in text mode without hitting network
+    monkeypatch.setattr(
+        updater.urllib.request,
+        "urlopen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("urlopen must not run")),
+    )
+    assert cli.main(["update", "--check", "--version", newer_tag]) == 0
+    assert capsys.readouterr().out.strip() == f"Update available: {paddock.__version__} -> {newer_tag} (source: version)"
+
+    # --plugins-only --dry-run preserves payload/text and leaves installed plugins untouched
+    assert cli.main(["update", "--plugins-only", "--dry-run", "--home", str(fake_home), "--json"]) == 0
+    po_dry_json = json.loads(capsys.readouterr().out)
+    assert po_dry_json["action"] == "update"
+    assert po_dry_json["mode"] == "dry-run"
+    assert po_dry_json["status"] == "dry-run"
+    assert po_dry_json["ok"] is True
+    assert po_dry_json["exit_code"] == 0
+    assert po_dry_json["dry_run"] is True
+    assert po_dry_json["plugins_only"] is True
+    assert po_dry_json["target_ref"] == current_tag
+    assert po_dry_json["ref_source"] == "local"
+    assert not any("uv tool install" in m for m in po_dry_json["messages"])
+    assert not any("skipping uv reinstall" in m for m in po_dry_json["messages"])
+    assert any("[dry-run] copy" in m for m in po_dry_json["messages"])
+    assert sentinel_path.read_text(encoding="utf-8") == sentinel_manifest
+
+    assert cli.main(["update", "--plugins-only", "--dry-run", "--home", str(fake_home)]) == 0
+    cap_po_dry = capsys.readouterr()
+    assert cap_po_dry.err == ""
+    assert "[dry-run] copy" in cap_po_dry.out
+    assert "uv tool install" not in cap_po_dry.out
+    assert "skipping uv reinstall" not in cap_po_dry.out
+    assert sentinel_path.read_text(encoding="utf-8") == sentinel_manifest
+
+    # --plugins-only in --json and text modes
+    assert cli.main(["update", "--plugins-only", "--home", str(fake_home), "--json"]) == 0
+    po_json = json.loads(capsys.readouterr().out)
+    assert po_json["action"] == "update"
+    assert po_json["mode"] == "plugins-only"
+    assert po_json["status"] == "updated"
+    assert po_json["ok"] is True
+    assert po_json["exit_code"] == 0
+    assert po_json["plugins_only"] is True
+    assert po_json["target_ref"] == current_tag
+    assert po_json["target_tag"] == current_tag
+    assert po_json["plugin_install"]["action"] == "install"
+    assert sentinel_path.read_text(encoding="utf-8") != sentinel_manifest
+
+    assert cli.main(["update", "--plugins-only", "--home", str(fake_home)]) == 0
+    cap_po = capsys.readouterr()
+    assert cap_po.err == ""
+    assert "Installed Antigravity plugin" in cap_po.out
 
 
 def test_backward_compatible_script_wrappers(

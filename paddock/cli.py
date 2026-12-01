@@ -137,6 +137,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Sync installed platform plugins from current package without running uv",
     )
+    p_update.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Force CLI reinstall via uv even when current version already matches target release tag",
+    )
     p_update.add_argument("--dry-run", action="store_true", help="Preview update without running uv or modifying files")
     p_update.add_argument("--home", default=None, help="Override user home directory")
     p_update.add_argument("--json", action="store_true", help="Emit JSON output")
@@ -403,6 +409,7 @@ def main(argv: list[str] | None = None) -> int:
                 use_main=args.use_main,
                 platform=args.platform,
                 plugins_only=args.plugins_only,
+                force=args.force,
                 dry_run=args.dry_run,
                 home_dir=args.home,
                 json_output=use_json,

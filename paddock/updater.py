@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from typing import Any
 import urllib.error
@@ -21,6 +23,8 @@ GITHUB_REPO_URL = "https://github.com/vdtongdev/paddock.git"
 GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/vdtongdev/paddock/releases/latest"
 
 _VALID_UPDATE_PLATFORMS: tuple[str, ...] = ("antigravity", "claude", "all")
+_WINDOWS_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_WINDOWS_CREATE_NO_WINDOW = 0x08000000
 _WINDOWS_LOCK_MARKERS: tuple[str, ...] = (
     "winerror 5",
     "winerror 32",
@@ -31,6 +35,85 @@ _WINDOWS_LOCK_MARKERS: tuple[str, ...] = (
 )
 _BEARER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+|bearer\s+)(\S+)")
 _GH_TOKEN_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]+\b")
+
+_WINDOWS_UPDATE_SCRIPT = r"""param([Parameter(Mandatory=$true)][string]$JobFile)
+
+$ErrorActionPreference = "Stop"
+$PSDefaultParameterValues["Out-File:Encoding"] = "utf8"
+$tmpDir = Split-Path -Parent $JobFile
+$logPath = $null
+$step = "init"
+$statusLine = $null
+
+try {
+    $job = Get-Content -LiteralPath $JobFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -eq $job) {
+        throw "Empty update job payload."
+    }
+    $ErrorActionPreference = "Continue"
+    $logPath = [string]$job.log_path
+
+    $step = "wait-parent"
+    if ($null -ne $job.parent_pid) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        while ([DateTime]::UtcNow -lt $deadline) {
+            $parentProc = Get-Process -Id $job.parent_pid -ErrorAction SilentlyContinue
+            if ($null -eq $parentProc) {
+                break
+            }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+
+    $step = "uv-tool-install"
+    $global:LASTEXITCODE = 0
+    & $job.uv_bin tool install --force $job.tool_spec *>> $job.log_path
+    if ($LASTEXITCODE -ne 0) {
+        $uvExit = if ($null -eq $LASTEXITCODE) { 1 } else { [int]$LASTEXITCODE }
+        $statusLine = "PADDOCK_UPDATE_STATUS=FAILED (step=uv-tool-install, exit=$uvExit)"
+    } else {
+        if (-not [string]::IsNullOrWhiteSpace($job.paddock_home)) {
+            $env:PADDOCK_HOME = $job.paddock_home
+        }
+
+        $step = "locate-paddock"
+        $paddockBin = $null
+        if (-not [string]::IsNullOrWhiteSpace($job.paddock_bin) -and (Test-Path -LiteralPath $job.paddock_bin)) {
+            $paddockBin = $job.paddock_bin
+        } else {
+            $paddockBin = (Get-Command paddock -ErrorAction SilentlyContinue).Source
+        }
+
+        if ([string]::IsNullOrWhiteSpace($paddockBin) -or -not (Test-Path -LiteralPath $paddockBin)) {
+            $statusLine = "PADDOCK_UPDATE_STATUS=FAILED (step=locate-paddock, exit=1)"
+        } else {
+            $step = "paddock-install"
+            $global:LASTEXITCODE = 0
+            & $paddockBin @($job.install_args) *>> $job.log_path
+            if ($LASTEXITCODE -ne 0) {
+                $installExit = if ($null -eq $LASTEXITCODE) { 1 } else { [int]$LASTEXITCODE }
+                $statusLine = "PADDOCK_UPDATE_STATUS=FAILED (step=paddock-install, exit=$installExit)"
+            } else {
+                $statusLine = "PADDOCK_UPDATE_STATUS=OK"
+            }
+        }
+    }
+} catch {
+    $errText = $_.Exception.Message
+    if (-not [string]::IsNullOrWhiteSpace($logPath) -and -not [string]::IsNullOrWhiteSpace($errText)) {
+        Add-Content -LiteralPath $logPath -Value $errText -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+    $failExit = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { [int]$LASTEXITCODE } else { 1 }
+    $statusLine = "PADDOCK_UPDATE_STATUS=FAILED (step=$step, exit=$failExit)"
+} finally {
+    if (-not [string]::IsNullOrWhiteSpace($logPath) -and -not [string]::IsNullOrWhiteSpace($statusLine)) {
+        Add-Content -LiteralPath $logPath -Value $statusLine -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+    if (-not [string]::IsNullOrWhiteSpace($tmpDir) -and (Test-Path -LiteralPath $tmpDir)) {
+        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+"""
 
 
 def _github_token() -> str:
@@ -295,7 +378,7 @@ def _subprocess_env(paddock_home: Path | str | None) -> dict[str, str] | None:
 def _locked_update_payload(tool_spec: str, ref: str) -> dict[str, Any]:
     """Build the `locked` payload emitted when Windows cannot overwrite the running CLI."""
     cmd_upgrade = f"uv tool install --force {tool_spec}"
-    cmd_install = "paddock install"
+    cmd_install = "paddock install --update"
     return {
         "action": "update",
         "mode": "full",
@@ -361,10 +444,109 @@ def _is_windows_uv_tool_self_invocation() -> bool:
     return any(_is_paddock_uv_receipt(prefix) for prefix in prefixes)
 
 
-def _run_uv_upgrade(tool_spec: str, ref: str) -> dict[str, Any] | None:
-    """Run `uv tool install --force <tool_spec>` and return an error payload on failure, else `None`."""
+def _missing_uv_payload(ref: str) -> dict[str, Any]:
+    """Build the error payload emitted when `uv` is not available on `PATH`."""
+    return {
+        "action": "update",
+        "mode": "full",
+        "status": "error",
+        "ok": False,
+        "exit_code": 1,
+        "target_ref": ref,
+        "error": (
+            "uv is required to upgrade the paddock CLI (not found on PATH). "
+            "Install uv (https://docs.astral.sh/uv/) or run `paddock update --plugins-only`."
+        ),
+    }
+
+
+def _validate_non_symlink_dir(path: Path, *, label: str) -> Path:
+    if installer.agents._is_symlink_or_junction(path):
+        raise ValueError(f"Refusing symlinked {label} directory: {path}")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"Expected {label} directory, found non-directory: {path}")
+    return path.resolve()
+
+
+def _resolve_windows_paddock_home(
+    effective_home: Path | None,
+    paddock_home: Path | str | None,
+) -> Path:
+    """Resolve `<effective_paddock_home>` safely for Windows self-update logs."""
+    if paddock_home is not None:
+        raw_ph = installer.agents._validate_raw_path_no_traversal(paddock_home, label="paddock_home")
+        return _validate_non_symlink_dir(raw_ph, label="paddock_home")
+
+    raw_env = os.environ.get("PADDOCK_HOME", "")
+    if raw_env.strip() or ("\x00" in raw_env or "\n" in raw_env or "\r" in raw_env):
+        env_arg = raw_env if ("\x00" in raw_env or "\n" in raw_env or "\r" in raw_env) else raw_env.strip()
+        raw_ph = installer.agents._validate_raw_path_no_traversal(env_arg, label="PADDOCK_HOME")
+        return _validate_non_symlink_dir(raw_ph, label="PADDOCK_HOME")
+
+    if effective_home is not None:
+        base_home = _validate_non_symlink_dir(effective_home, label="home")
+    else:
+        raw_home = installer.agents._validate_raw_path_no_traversal(Path.home(), label="home")
+        base_home = _validate_non_symlink_dir(raw_home, label="home")
+
+    return _validate_non_symlink_dir(base_home / ".paddock", label="Paddock home")
+
+
+def _prepare_windows_update_log_path(effective_paddock_home: Path) -> Path:
+    """Validate and create `<effective_paddock_home>/logs/` and return the helper log path."""
+    logs_dir = effective_paddock_home / "logs"
+    if installer.agents._is_symlink_or_junction(logs_dir):
+        raise ValueError(f"Refusing symlinked update logs directory: {logs_dir}")
+    if logs_dir.exists() and not logs_dir.is_dir():
+        raise ValueError(f"Expected update logs directory, found non-directory: {logs_dir}")
+
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    resolved_logs_dir = logs_dir.resolve()
+    if resolved_logs_dir.parent != effective_paddock_home or resolved_logs_dir.name != "logs":
+        raise ValueError(f"Update logs directory escapes Paddock home: {resolved_logs_dir}")
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    log_path = resolved_logs_dir / f"update-{stamp}-{os.getpid()}.log"
+    if installer.agents._is_symlink_or_junction(log_path):
+        raise ValueError(f"Refusing symlinked update log file: {log_path}")
+    return log_path
+
+
+def _build_validated_tool_spec(target: dict[str, Any]) -> str:
+    """Build `git+<GITHUB_REPO_URL>@<ref>` from validated release tag or literal `'main'`."""
+    ref = str(target["ref"])
+    if not target.get("is_release") and ref == "main":
+        validated_ref = "main"
+    else:
+        validated_ref = version_mod.validate_release_tag(ref)
+    return f"git+{GITHUB_REPO_URL}@{validated_ref}"
+
+
+def _run_windows_detached_update(
+    *,
+    target: dict[str, Any],
+    platform: str | None,
+    effective_home: Path | None,
+    home_dir: Path | str | None,
+    paddock_home: Path | str | None,
+    repo: Path | str | None,
+) -> dict[str, Any]:
+    """Stage job files and spawn a detached PowerShell updater for Windows `uv tool` installs."""
+    ref = str(target["ref"])
+    tool_spec = _build_validated_tool_spec(target)
+
     uv_bin = shutil.which("uv")
     if uv_bin is None:
+        return _missing_uv_payload(ref)
+
+    ps_bin = shutil.which("pwsh") or shutil.which("powershell")
+    if ps_bin is None:
+        return _locked_update_payload(tool_spec, ref)
+
+    try:
+        effective_paddock_home = _resolve_windows_paddock_home(effective_home, paddock_home)
+        log_path = _prepare_windows_update_log_path(effective_paddock_home)
+    except ValueError as exc:
         return {
             "action": "update",
             "mode": "full",
@@ -372,11 +554,94 @@ def _run_uv_upgrade(tool_spec: str, ref: str) -> dict[str, Any] | None:
             "ok": False,
             "exit_code": 1,
             "target_ref": ref,
-            "error": (
-                "uv is required to upgrade the paddock CLI (not found on PATH). "
-                "Install uv (https://docs.astral.sh/uv/) or run `paddock update --plugins-only`."
-            ),
+            "error": _redact_secrets(str(exc)),
         }
+    except OSError:
+        return _locked_update_payload(tool_spec, ref)
+
+    install_args: list[str] = ["install", "--update"]
+    if platform is not None:
+        install_args.extend(["--platform", platform])
+    if effective_home is not None and home_dir is not None:
+        install_args.extend(["--home", str(effective_home)])
+    if repo is not None:
+        install_args.extend(["--repo", str(repo)])
+
+    job_payload: dict[str, Any] = {
+        "parent_pid": os.getpid(),
+        "uv_bin": uv_bin,
+        "tool_spec": tool_spec,
+        "paddock_bin": shutil.which("paddock") or "",
+        "install_args": install_args,
+        "paddock_home": str(effective_paddock_home) if paddock_home is not None else "",
+        "log_path": str(log_path),
+    }
+
+    tmp_dir: Path | None = None
+    try:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="paddock-update-"))
+        job_path = tmp_dir / "job.json"
+        script_path = tmp_dir / "run_update.ps1"
+        job_path.write_text(
+            json.dumps(job_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        script_path.write_text(_WINDOWS_UPDATE_SCRIPT, encoding="utf-8")
+
+        creationflags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", _WINDOWS_CREATE_NEW_PROCESS_GROUP)
+            | getattr(subprocess, "CREATE_NO_WINDOW", _WINDOWS_CREATE_NO_WINDOW)
+        )
+        proc = subprocess.Popen(
+            [
+                ps_bin,
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+                "-JobFile",
+                str(job_path),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=creationflags,
+        )
+    except OSError:
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        return _locked_update_payload(tool_spec, ref)
+
+    return {
+        "action": "update",
+        "mode": "full",
+        "status": "scheduled",
+        "ok": True,
+        "exit_code": 0,
+        "detached": True,
+        "helper_pid": proc.pid,
+        "log_path": str(log_path),
+        "current_version": __version__,
+        "target_ref": ref,
+        "target_tag": target["tag"],
+        "ref_source": target["source"],
+        "messages": [
+            f"Started background Paddock update (v{__version__} -> {ref}).",
+            f"Log: {log_path}",
+        ],
+    }
+
+
+def _run_uv_upgrade(tool_spec: str, ref: str) -> dict[str, Any] | None:
+    """Run `uv tool install --force <tool_spec>` and return an error payload on failure, else `None`."""
+    uv_bin = shutil.which("uv")
+    if uv_bin is None:
+        return _missing_uv_payload(ref)
 
     if _is_windows_uv_tool_self_invocation():
         return _locked_update_payload(tool_spec, ref)
@@ -522,6 +787,38 @@ def _run_upgraded_install(
     }
 
 
+def _sync_plugins_in_process(
+    *,
+    mode: str,
+    ref: str,
+    platform: str | None,
+    effective_home: Path | None,
+    paddock_home: Path | str | None,
+    repo: Path | str | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Run in-process plugin sync and return `(install_report, error_payload)`."""
+    try:
+        install_report = installer.install_targets(
+            platform=platform,
+            home_dir=effective_home,
+            dry_run=False,
+            paddock_home=paddock_home,
+            repo=repo,
+            update_existing=True,
+        )
+    except (ValueError, OSError, RuntimeError, FileNotFoundError) as exc:
+        return None, {
+            "action": "update",
+            "mode": mode,
+            "status": "error",
+            "ok": False,
+            "exit_code": 1,
+            "target_ref": ref,
+            "error": _redact_secrets(str(exc)),
+        }
+    return install_report, None
+
+
 def run_update(
     *,
     check: bool = False,
@@ -529,6 +826,7 @@ def run_update(
     use_main: bool = False,
     platform: str | None = None,
     plugins_only: bool = False,
+    force: bool = False,
     dry_run: bool = False,
     home_dir: Path | str | None = None,
     paddock_home: Path | str | None = None,
@@ -563,10 +861,21 @@ def run_update(
 
     ref = str(target["ref"])
     tool_spec = f"git+{GITHUB_REPO_URL}@{ref}"
+    up_to_date = (
+        not plugins_only
+        and not force
+        and bool(target["is_release"])
+        and isinstance(target["tag"], str)
+        and version_mod.compare_versions(target["tag"], __version__) == 0
+    )
 
     if dry_run:
         messages: list[str] = []
-        if not plugins_only:
+        if up_to_date:
+            messages.append(
+                f"[dry-run] Paddock CLI is already up to date (v{__version__}); skipping uv reinstall"
+            )
+        elif not plugins_only:
             messages.append(f"[dry-run] run: uv tool install --force {tool_spec}")
         install_report = installer.install_targets(
             platform=platform,
@@ -596,26 +905,16 @@ def run_update(
         return 0
 
     if plugins_only:
-        try:
-            install_report = installer.install_targets(
-                platform=platform,
-                home_dir=effective_home,
-                dry_run=False,
-                paddock_home=paddock_home,
-                repo=repo,
-                update_existing=True,
-            )
-        except (ValueError, OSError, RuntimeError, FileNotFoundError) as exc:
-            payload = {
-                "action": "update",
-                "mode": "plugins-only",
-                "status": "error",
-                "ok": False,
-                "exit_code": 1,
-                "target_ref": ref,
-                "error": _redact_secrets(str(exc)),
-            }
-            _emit_payload(payload, json_output=json_output)
+        install_report, err_payload = _sync_plugins_in_process(
+            mode="plugins-only",
+            ref=ref,
+            platform=platform,
+            effective_home=effective_home,
+            paddock_home=paddock_home,
+            repo=repo,
+        )
+        if err_payload is not None or install_report is None:
+            _emit_payload(err_payload or {}, json_output=json_output)
             return 1
 
         payload = {
@@ -633,6 +932,51 @@ def run_update(
         }
         _emit_payload(payload, json_output=json_output)
         return 0
+
+    if up_to_date:
+        install_report, err_payload = _sync_plugins_in_process(
+            mode="full",
+            ref=ref,
+            platform=platform,
+            effective_home=effective_home,
+            paddock_home=paddock_home,
+            repo=repo,
+        )
+        if err_payload is not None or install_report is None:
+            _emit_payload(err_payload or {}, json_output=json_output)
+            return 1
+
+        payload = {
+            "action": "update",
+            "mode": "full",
+            "status": "up-to-date",
+            "ok": True,
+            "exit_code": 0,
+            "cli_skipped": True,
+            "current_version": __version__,
+            "target_ref": ref,
+            "target_tag": target["tag"],
+            "ref_source": target["source"],
+            "plugin_install": install_report,
+            "messages": [
+                f"Paddock CLI is already up to date (v{__version__}); synced plugins.",
+                *install_report.get("messages", []),
+            ],
+        }
+        _emit_payload(payload, json_output=json_output)
+        return 0
+
+    if _is_windows_uv_tool_self_invocation():
+        payload = _run_windows_detached_update(
+            target=target,
+            platform=platform,
+            effective_home=effective_home,
+            home_dir=home_dir,
+            paddock_home=paddock_home,
+            repo=repo,
+        )
+        _emit_payload(payload, json_output=json_output)
+        return int(payload["exit_code"])
 
     err_payload = _run_uv_upgrade(tool_spec, ref)
     if err_payload is not None:
