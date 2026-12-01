@@ -326,6 +326,49 @@ def test_dsh_adapter_argv_which_shims_and_large_prompt_cleanup(
     assert observed_cleanup_paths and all(not p.exists() for p in observed_cleanup_paths)
 
 
+def test_dsh_cordis_patch_utf8_bom_applies_effort_override(tmp_path: Path) -> None:
+    dsh_home = tmp_path / "dsh_home"
+    patch_cfg = dsh_home / "profiles" / "headless" / "cordis.patch.yml"
+    patch_cfg.parent.mkdir(parents=True, exist_ok=True)
+    patch_cfg.write_text(
+        "- id: llm-pi-ai\n"
+        "  config:\n"
+        "    providers:\n"
+        "      svisor:\n"
+        "        models:\n"
+        "          - id: allard-flash\n"
+        "            reasoningEfforts:\n"
+        "              off: {}\n"
+        "              low: {}\n"
+        "              medium: {}\n"
+        "              high: {}\n"
+        "- id: agent-default-model\n"
+        "  config:\n"
+        "    provider: svisor\n"
+        "    model: allard-flash\n"
+        "    reasoningEffort: high\n",
+        encoding="utf-8-sig",
+    )
+    assert patch_cfg.read_bytes().startswith(b"\xef\xbb\xbf")
+
+    hints = runner._load_dsh_profile_hints("headless", {"DSH_HOME": str(dsh_home)})
+    assert hints["providers"] == {"svisor": {"allard-flash": {"off", "low", "medium", "high"}}}
+    assert hints["default_effort"] == "high"
+
+    overlay_path, note = runner._build_cordis_patch_overlay(
+        hints=hints,
+        model="allard-flash",
+        effort="medium",
+    )
+    try:
+        assert note is None
+        assert overlay_path is not None
+        assert 'reasoningEffort: "medium"' in overlay_path.read_text(encoding="utf-8")
+    finally:
+        if overlay_path is not None:
+            runner._cleanup_paths([overlay_path])
+
+
 def test_preflight_blocks_missing_binary_and_env_vars(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

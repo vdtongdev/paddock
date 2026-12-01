@@ -498,7 +498,7 @@ def _validate_plan_path(
     if not resolved_plan.is_file():
         raise FileNotFoundError(f"Plan file not found: {resolved_plan}")
 
-    text = resolved_plan.read_text(encoding="utf-8", errors="replace")
+    text = resolved_plan.read_text(encoding="utf-8-sig", errors="replace")
     if "Agent:" not in text or "Files:" not in text:
         raise ValueError(
             f"Plan '{resolved_plan.name}' must declare 'Agent:' and 'Files:' headers"
@@ -838,7 +838,7 @@ def _parse_dsh_patch_file(path: Path) -> dict[str, Any]:
     try:
         if _is_symlink_or_junction(path) or not path.is_file():
             return info
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
         return info
 
@@ -1012,7 +1012,7 @@ def _script_supports_help_probe(resolved_binary: str) -> bool:
             cand = bin_path.parent / cand
         if cand.is_file():
             try:
-                sub_text = cand.read_text(encoding="utf-8", errors="replace")[:65536]
+                sub_text = cand.read_text(encoding="utf-8-sig", errors="replace")[:65536]
                 if _SAFE_PROBE_MARKER_RE.search(sub_text):
                     return True
             except OSError:

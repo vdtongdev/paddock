@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Decode UTF-8 BOM (`utf-8-sig`) in `core/config/runner.py` (`_parse_dsh_patch_file`, `_validate_plan_path`, `_script_supports_help_probe`, and synced `paddock_core/runner.py` copies) so BOM-prefixed `cordis.patch.yml`, plan, and helper script files parse cleanly, with regression coverage (`test_dsh_cordis_patch_utf8_bom_applies_effort_override`) in `tests/test_runner.py`.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added
